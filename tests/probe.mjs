@@ -1090,8 +1090,114 @@ store.writeHookCommand = "";
 
   // 软注入的服务必须从【回调参数】取（v0.8 首发 bug：外层 ctx.tools 在真实宿主是
   // undefined → 注册静默失败）。替身把服务放 cb 参数上，断言 register 真被调到。
-  check(registeredTools.length === 1 && registeredTools[0].name === "memory_search", `v0.8: memory_search 经软注入注册（实际 ${registeredTools.map((t) => t.name).join(",") || "无"}）`);
-  check(typeof registeredTools[0]?.execute === "function" && typeof registeredTools[0]?.output?.render === "function", "v0.8: 工具带 execute 与 output.render");
+  const toolNames = registeredTools.map((t) => t.name);
+  check(toolNames.includes("memory_search") && toolNames.includes("memory_write"), `v0.9.6: memory_search 与 memory_write 均经软注入注册（实际 ${toolNames.join(",") || "无"}）`);
+  const writeTool = registeredTools.find((t) => t.name === "memory_write");
+  check(typeof registeredTools[0]?.execute === "function" && typeof registeredTools[0]?.output?.render === "function", "v0.8: memory_search 带 execute 与 output.render");
+  check(typeof writeTool?.execute === "function" && typeof writeTool?.output?.render === "function", "v0.9.6: memory_write 带 execute 与 output.render");
+
+  // ── v0.9.6: agy_tool 镜像解包 + memory_write 回合记忆活动投影 ─────────────
+  const agyTopicPath = `${HOME}/.dsh/memory/topics/agy-test.md`;
+  const agyProjPath = `${HOME}/.dsh/memory/projects/${SLUG}/demo-topic.md`;
+  const evAgy = [
+    { type: "tool/call", seq: 1, time: 0, data: { turn: 4, step: 1, callId: "a1", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 1, tool: "memory_search", server: "dsh-tools-60099", input: { query: "agy" } }) } },
+    { type: "tool/result", seq: 2, time: 0, data: { turn: 4, step: 1, message: { source: { callId: "a1" }, content: [{ type: "text", text: "ok" }] } } },
+    { type: "tool/call", seq: 3, time: 0, data: { turn: 4, step: 2, callId: "a2", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 2, tool: "read_file", input: { Path: agyProjPath, StartLine: 1 } }) } },
+    { type: "tool/result", seq: 4, time: 0, data: { turn: 4, step: 2, message: { source: { callId: "a2" }, content: [{ type: "text", text: "ok" }] } } },
+    { type: "tool/call", seq: 5, time: 0, data: { turn: 4, step: 3, callId: "a3", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 3, tool: "edit_file", input: { Path: agyTopicPath } }) } },
+    { type: "tool/result", seq: 6, time: 0, data: { turn: 4, step: 3, message: { source: { callId: "a3" }, content: [{ type: "text", text: "ok" }] } } },
+    { type: "tool/call", seq: 7, time: 0, data: { turn: 4, step: 4, callId: "a4", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 4, tool: "mcp_dsh-tools-60099_memory_write", input: { action: "append", layer: "project", file: "demo-topic.md", content: "- [2026-01-02] ok" } }) } },
+    { type: "tool/result", seq: 8, time: 0, data: { turn: 4, step: 4, message: { source: { callId: "a4" }, content: [{ type: "text", text: `已写入记忆：${agyProjPath}（append，+1/−0 行，32 bytes）` }] } } },
+    { type: "tool/call", seq: 9, time: 0, data: { turn: 4, step: 5, callId: "a5", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 5, tool: "memory_write", input: { action: "append", layer: "global", file: "bad.md", content: "bad" } }) } },
+    { type: "tool/result", seq: 10, time: 0, data: { turn: 4, step: 5, message: { source: { callId: "a5" }, content: [{ type: "text", text: "写入记忆失败：格式错" }] } } },
+    { type: "tool/call", seq: 11, time: 0, data: { turn: 4, step: 6, callId: "a6", name: "agy_tool", arguments: JSON.stringify({ run: "r1", step: 6, tool: "read_file", input: { Path: "/etc/hosts" } }) } },
+    { type: "tool/result", seq: 12, time: 0, data: { turn: 4, step: 6, message: { source: { callId: "a6" }, content: [{ type: "text", text: "ok" }] } } },
+  ];
+  const tAgy = host.projectMemoryActivity("sess-probe-agy", mk(evAgy)).get(4);
+  check(tAgy && tAgy.reads.length === 2, `v0.9.6: agy_tool 解包 reads（memory_search + read_file，忽略非记忆路径，实际 ${tAgy?.reads.length}）`);
+  check(tAgy?.reads[0]?.tool === "memory_search" && tAgy?.reads[0]?.label === "记忆检索", "v0.9.6: agy_tool(memory_search) 正常记入 reads");
+  check(tAgy?.reads[1]?.tool === "read" && tAgy?.reads[1]?.path === agyProjPath && tAgy?.reads[1]?.offset === 1, "v0.9.6: agy_tool(read_file) 还原 tool/path/offset");
+  check(tAgy && tAgy.writes.length === 2, `v0.9.6: agy_tool 解包 writes（edit_file + 成功 memory_write，失败不计，实际 ${tAgy?.writes.length}）`);
+  check(tAgy?.writes[0]?.tool === "edit" && tAgy?.writes[0]?.path === agyTopicPath, "v0.9.6: agy_tool(edit_file) 进 writes 且 path 准确");
+  check(tAgy?.writes[1]?.tool === "memory_write" && tAgy?.writes[1]?.path === agyProjPath && tAgy?.writes[1]?.label === "demo-topic", "v0.9.6: agy_tool(memory_write) 从 tool/result 升级精确路径");
+
+  // ── v0.9.6: memory_write 工具端到端（append / replace / create / 守卫 / 审计）──
+  const fakeAgentDir = { id: "sess-mw-1", session: { header: { cwd: "/Users/probe/code/demo" } } };
+  const fakeAgentSingle = { id: "sess-mw-2", session: { header: { cwd: "/Users/probe/code/single" } } };
+  const mwGlobalCreate = await writeTool.execute(
+    { action: "create", layer: "global", file: "mw-topic", header: "<!-- 测试片 · 关键词A -->", content: "- [2026-01-02] 第一条事实" },
+    { agent: fakeAgentDir },
+  );
+  check(mwGlobalCreate.ok === true && mwGlobalCreate.path === `${HOME}/.dsh/memory/topics/mw-topic.md`, "v0.9.6: memory_write create 全局分片（自动补 .md + 首行注释）");
+  check(readFileSync(mwGlobalCreate.path, "utf8").includes("<!-- 测试片 · 关键词A -->") && readFileSync(mwGlobalCreate.path, "utf8").includes("- [2026-01-02] 第一条事实"), "v0.9.6: create 内容落盘正确");
+
+  const mwDupCreate = await writeTool.execute(
+    { action: "create", layer: "global", file: "mw-topic.md", content: "- [2026-01-03] 覆写尝试" },
+    { agent: fakeAgentDir },
+  );
+  check(mwDupCreate.ok === false && mwDupCreate.error.includes("已存在"), "v0.9.6: create 拒绝覆写已有分片");
+
+  const mwAppend = await writeTool.execute(
+    { action: "append", layer: "global", file: "mw-topic.md", content: "- [2026-01-03] 第二条事实" },
+    { agent: fakeAgentDir },
+  );
+  check(mwAppend.ok === true && mwAppend.added === 1, "v0.9.6: append 向已有分片追加条目");
+
+  const mwReplace = await writeTool.execute(
+    { action: "replace", path: mwGlobalCreate.path, old_text: "- [2026-01-02] 第一条事实", content: "- [2026-01-04] 修正后的事实" },
+    { agent: fakeAgentDir },
+  );
+  check(mwReplace.ok === true && readFileSync(mwGlobalCreate.path, "utf8").includes("修正后的事实") && !readFileSync(mwGlobalCreate.path, "utf8").includes("第一条事实"), "v0.9.6: replace 按 path 就地改写旧条目");
+
+  const mwProjNoFile = await writeTool.execute(
+    { action: "append", layer: "project", content: "- [2026-01-05] 缺文件名" },
+    { agent: fakeAgentDir },
+  );
+  check(mwProjNoFile.ok === false && mwProjNoFile.error.includes("file"), "v0.9.6: 目录形态项目缺 file 给出明确提示");
+
+  const mwProjDir = await writeTool.execute(
+    { action: "append", layer: "project", file: "demo-topic.md", content: "- [2026-01-05] 项目目录分片条目" },
+    { agent: fakeAgentDir },
+  );
+  check(mwProjDir.ok === true && mwProjDir.path === agyProjPath, "v0.9.6: layer=project + file 写入项目目录分片");
+
+  const mwProjSingle = await writeTool.execute(
+    { action: "append", layer: "project", content: "- [2026-01-05] 单文件项目条目" },
+    { agent: fakeAgentSingle },
+  );
+  check(mwProjSingle.ok === true && mwProjSingle.path === `${HOME}/.dsh/memory/projects/${SINGLE_SLUG}.md`, "v0.9.6: 单文件形态项目省略 file 自动定位 <slug>.md");
+
+  const mwSecret = await writeTool.execute(
+    { action: "append", layer: "global", file: "mw-topic.md", content: "- [2026-01-05] key 是 sk-1234567890abcdefghijklmnop" },
+    { agent: fakeAgentDir },
+  );
+  check(mwSecret.ok === false && mwSecret.decision === "deny" && mwSecret.error.includes("凭据"), "v0.9.6: memory_write 命中凭据规则直接 deny");
+
+  const mwBadFormat = await writeTool.execute(
+    { action: "append", layer: "global", file: "mw-topic.md", content: "- [bad-date] 格式不对" },
+    { agent: fakeAgentDir },
+  );
+  check(mwBadFormat.ok === false && mwBadFormat.decision === "deny", "v0.9.6: memory_write 命中坏格式直接 deny");
+
+  const mwEscape = await writeTool.execute(
+    { action: "append", path: `${HOME}/.dsh/AGENTS.md`, content: "- [2026-01-05] 不许改规则" },
+    { agent: fakeAgentDir },
+  );
+  check(mwEscape.ok === false, "v0.9.6: memory_write 拒绝修改记忆目录外 / AGENTS.md");
+
+  const mwTraversal = await writeTool.execute(
+    { action: "append", layer: "global", file: "../audit.log", content: "- [2026-01-05] 穿越" },
+    { agent: fakeAgentDir },
+  );
+  check(mwTraversal.ok === false, "v0.9.6: memory_write 拒绝 file 路径穿越");
+
+  const mwAudit = readFileSync(`${HOME}/.dsh/memory/audit.log`, "utf8");
+  check(mwAudit.includes('"tool":"memory_write"') && mwAudit.includes('"event":"post-write"'), "v0.9.6: memory_write 写入记录进入 audit.log");
+
+  const renderedOk = writeTool.output.render({}, mwAppend)[0]?.text ?? "";
+  check(renderedOk.startsWith(`已写入记忆：${mwGlobalCreate.path}`), "v0.9.6: memory_write render 首行带精确落盘路径");
+  const renderedErr = writeTool.output.render({}, mwSecret)[0]?.text ?? "";
+  check(renderedErr.startsWith("写入记忆失败："), "v0.9.6: memory_write render 失败文案可被活动投影过滤");
   // agents 软注入视图：handleActivity 按它取 agent.session —— 用 fakeAgents 走一遍
   const actJson = await new Promise((resolve) => {
     const fakeRes = {
@@ -1201,6 +1307,17 @@ store.writeHookCommand = "";
   check(okCard === NEXT_PASSED, "card: 召唤中写卡片记忆 → 放行");
   const badCard = await denyWrite(SESSION, { file_path: CARD_PATH, content: "- [2026-13-99] bad date\n" });
   check(badCard.kind === "deny", "card: 卡片层仍走规则（坏日期 → deny）");
+  const mwCardDeny = await host.executeMemoryWrite(
+    { action: "append", layer: "global", file: "foo.md", content: "- [2026-01-01] x" },
+    { agent: { id: SESSION } },
+  );
+  check(mwCardDeny.ok === false && mwCardDeny.decision === "deny" && mwCardDeny.error.includes("角色卡召唤"), "card: memory_write 召唤中写全局层 → deny");
+  const mwCardOk = await host.executeMemoryWrite(
+    { action: "append", layer: "card", content: "- [2026-01-02] 探针卡新增偏好" },
+    { agent: { id: SESSION } },
+  );
+  check(mwCardOk.ok === true && mwCardOk.path === CARD_PATH && readFileSync(CARD_PATH, "utf8").includes("探针卡新增偏好"), "card: memory_write layer=card 写入当前卡片记忆");
+  writeFileSync(CARD_PATH, "- [2026-01-01] 探针卡喜欢咖啡\n");
   const bashCard = await pre({ name: "bash", agent: { id: SESSION }, arguments: { command: `echo x >> ~/.dsh/memory/cards/${CARD_SLUG}.md` } }, passNext);
   check(bashCard === NEXT_PASSED, "card: 召唤中 bash 只写卡片记忆 → 放行");
   const bashGlobal = await pre({ name: "bash", agent: { id: SESSION }, arguments: { command: "echo x >> ~/.dsh/memory/topics/foo.md" } }, passNext);

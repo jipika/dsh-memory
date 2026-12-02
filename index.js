@@ -470,6 +470,9 @@ export {
   scoreShards,
   formatSearchResults,
   toolMemoryHit,
+  unwrapAgyToolCall,
+  executeMemoryWrite,
+  formatMemoryWriteResult,
   projectMemoryActivity,
   handleActivity,
   extractEntries,
@@ -3210,6 +3213,7 @@ const DISCIPLINE_HEAD = {
 const DISCIPLINE_TAIL = [
   "     · 【检索分级】1–2 条由主代理自己读；要同时读 ≥3 条 / 跨 ≥2 片 / 某片正文 ≥3k 字符时 → 派**检索子代理**：工具表里有 `subagent_memory` 就用它（固定低档思考强度、工具面只留 read/grep/glob，返回更快），没有就退回 `subagent`。只让它回「与任务相关的事实 + 所在文件与行号」，不要把整片原文带回主对话（原文留在它的上下文里）",
   "     · 【写入判据】值得记：可复用的结论、用户偏好、坑与成因；不值得记：过程叙述、能从仓库或 git 推导的内容、一次性中间状态",
+  "     · 【写入工具】有新结论时优先调用 `memory_write`（`append` 追加 / `replace` 就地改写 / `create` 新建分片，由宿主定位全局·项目·卡片层并落盘，不受隔离 HOME 影响）；也兼容原生 write/edit",
   "     · 条目格式 `- [YYYY-MM-DD] 事实`；全局层写 ~/.dsh/memory/topics/ 分片（**新片首行写 `<!-- 片名 · 关键词… -->`**，关键词会进索引供路由），项目层写对应文件并登记 MEMORY.md；某片出现 ⚠️超建议 时按子主题就地拆片",
   "     · 同一事实有了新结论就**就地改写那一行**（不追加第二条、不写「已改为」的变迁史）；发现过时条目就地修正",
   "     · 写入动作由钩子校验：格式错/含凭据/覆盖历史 → 直接拒绝（deny，原因会回到你面前）；shell 写记忆不转人工，凭据字面量同样落盘前 deny",
@@ -3488,18 +3492,336 @@ const ACTIVITY_TURN_KEEP = 50;
 /** sessionId → {eventCount, lastEventSeq, byTurn: Map<turn, activity>, pending: Map<callId, call>} */
 const activityStates = new Map();
 
+/** 校验并归一化单个分片文件名（禁止路径穿越、隐藏文件、非法字符；缺 .md 自动补齐）。 */
+function sanitizeMemoryFileName(raw) {
+  const s = firstText(raw);
+  if (s === "" || s.includes("/") || s.includes("\\") || s.includes("..") || s.startsWith(".") || /[\r\n\0]/.test(s)) {
+    return "";
+  }
+  const withExt = /\.md$/i.test(s) ? s : `${s}.md`;
+  if (!/^[A-Za-z0-9._\u4e00-\u9fff-]+$/.test(withExt)) return "";
+  return withExt;
+}
+
+/** 列出目录内 .md 分片名（供缺省 file 报错提示用）。 */
+function listMdNames(dir) {
+  try {
+    if (!isDir(dir)) return [];
+    return readdirSync(dir)
+      .filter((n) => /\.md$/i.test(n) && !n.startsWith("."))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** 解析 memory_write 的目标路径与层归属（始终锚定宿主 HOME，不受子进程/AGY 隔离 HOME 影响）。 */
+function resolveMemoryWriteTarget(args, exec) {
+  const rawPath = firstText(args?.path);
+  if (rawPath !== "") {
+    const normalized = normalizeToolPath(rawPath);
+    if (normalized === "" || /(?:^|\/)\.\.(?:\/|$)/.test(normalized)) {
+      return { ok: false, error: "path 非法或包含路径穿越（..）。" };
+    }
+    const resolved = normalizePathText(resolve(normalized));
+    const memRoot = normalizePathText(`${HOME}/.dsh/memory`);
+    const globalSingle = normalizePathText(`${HOME}/.dsh/memory.md`);
+    if (!isUnderPath(resolved, memRoot) && !samePath(resolved, globalSingle)) {
+      return { ok: false, error: `path 超出长期记忆目录（${memRoot}）：${rawPath}` };
+    }
+    const hit = memoryTargetOf(resolved);
+    if (!hit || hit.kind === "rules" || hit.kind === "plugin-internal" || hit.kind === "other") {
+      return {
+        ok: false,
+        error: hit?.kind === "rules"
+          ? "AGENTS.md 属于全局规则文件，请勿通过 memory_write 修改。"
+          : `path 不是可写的长期记忆分片（${hit?.kind ?? "unknown"}）：${resolved}`,
+      };
+    }
+    return { ok: true, path: resolved, target: hit };
+  }
+
+  const layer = firstText(args?.layer);
+  if (layer === "global") {
+    const fname = sanitizeMemoryFileName(args?.file);
+    if (fname === "") {
+      return { ok: false, error: "layer=global 时必须提供合法的 file 分片文件名（如 plugin-notes.md，不含斜杠或 ..）。" };
+    }
+    const targetPath = `${TOPICS_DIR}/${fname}`;
+    const hit = memoryTargetOf(targetPath);
+    return hit ? { ok: true, path: targetPath, target: hit } : { ok: false, error: `无法解析全局分片路径：${targetPath}` };
+  }
+
+  if (layer === "project") {
+    const cwd = readAgentCwd(exec?.agent);
+    if (!cwd) {
+      return { ok: false, error: "当前会话工作目录不可用，无法自动定位项目记忆；请显式传入 path 或 layer=global。" };
+    }
+    const slug = slugOf(cwd);
+    const projDir = `${HOME}/.dsh/memory/projects/${slug}`;
+    const projSingle = `${HOME}/.dsh/memory/projects/${slug}.md`;
+    const rawFile = firstText(args?.file);
+    if (rawFile !== "") {
+      const fname = sanitizeMemoryFileName(rawFile);
+      if (fname === "") {
+        return { ok: false, error: "file 文件名非法（不能包含斜杠、.. 或前导点）。" };
+      }
+      const targetPath = `${projDir}/${fname}`;
+      const hit = memoryTargetOf(targetPath);
+      return hit ? { ok: true, path: targetPath, target: hit } : { ok: false, error: `无法解析项目分片路径：${targetPath}` };
+    }
+    if (isDir(projDir)) {
+      const names = listMdNames(projDir);
+      return {
+        ok: false,
+        error: `当前项目记忆为目录形态（${projDir}），请传入 file 参数（如 "MEMORY.md" 或分片名${names.length ? `；已有：${names.slice(0, 8).join("、")}` : ""}）。`,
+      };
+    }
+    const hit = memoryTargetOf(projSingle);
+    return hit ? { ok: true, path: projSingle, target: hit } : { ok: false, error: `无法解析项目单文件路径：${projSingle}` };
+  }
+
+  if (layer === "card") {
+    const guarded = summonGuardHit(exec?.agent?.id);
+    if (!guarded?.card || readSettings().cardsEnabled === false) {
+      return { ok: false, error: "当前会话没有可用的角色卡记忆层（未处于单卡召唤或卡片记忆已关闭）。" };
+    }
+    const targetPath = normalizeToolPath(guarded.card.path);
+    const hit = memoryTargetOf(targetPath);
+    return hit ? { ok: true, path: targetPath, target: hit } : { ok: false, error: `无法解析卡片记忆路径：${targetPath}` };
+  }
+
+  return { ok: false, error: "请提供 path，或指定 layer（global | project | card）。" };
+}
+
+/** 执行 memory_write 工具：宿主定位 + 守卫校验（召唤隔离/格式/日期/凭据/外部钩子）+ 原子落盘 + 审计。 */
+async function executeMemoryWrite(args, exec) {
+  const action = firstText(args?.action);
+  if (action !== "append" && action !== "replace" && action !== "create") {
+    return { ok: false, error: "action 必须是 append、replace 或 create 之一。" };
+  }
+  const rawContent = typeof args?.content === "string" ? args.content.replace(/\r\n/g, "\n") : "";
+  if (rawContent.trim().length === 0) {
+    return { ok: false, error: "content 不能为空。" };
+  }
+
+  const resolved = resolveMemoryWriteTarget(args, exec);
+  if (!resolved.ok) return resolved;
+  const { path, target } = resolved;
+
+  const cfg = guardConfig();
+  const guarded = summonGuardHit(exec?.agent?.id);
+  if (cfg.guard !== "off" && guarded && target.kind !== "card") {
+    const isCast = String(guarded.hit?.fullPath ?? "").includes(",");
+    const cardHint = guarded.card && cfg.values?.cardsEnabled !== false
+      ? `本卡的剧情/世界事实只写卡片记忆（传 layer:"card" 或 path:"${guarded.card.path}"）。`
+      : isCast
+        ? "本会话是多卡阵容（cast），没有单卡记忆路径，请不要写长期记忆。"
+        : "本会话的卡片记忆层已关闭：没有任何可写记忆路径，请不要写长期记忆。";
+    const reason =
+      `dsh-memory write-guard：本会话处于角色卡召唤（${String(guarded.hit?.name ?? "卡片")}），` +
+      `长期记忆（全局 topics/ · 项目层 · 规则文件）已屏蔽 —— 剧情事实留在这里会污染后续所有会话。${cardHint}`;
+    auditLog({ event: "pre-execute", tool: "memory_write", path, target: target.kind, layer: target.layer, decision: "deny", reason: reason.slice(0, 500) });
+    return { ok: false, decision: "deny", error: reason };
+  }
+
+  const exists = existsSync(path);
+  const oldText = exists ? readOrEmpty(path).replace(/\r\n/g, "\n") : "";
+  const header = firstText(args?.header);
+  const body = rawContent.trimEnd();
+  let newText = oldText;
+
+  if (action === "create") {
+    if (exists) {
+      return { ok: false, error: `分片已存在（${path}），action=create 不会覆写已有文件；请改用 append 追加或 replace 就地修改。` };
+    }
+    newText = header && !body.trimStart().startsWith("<!--") ? `${header}\n\n${body}\n` : `${body}\n`;
+  } else if (action === "append") {
+    if (!exists || oldText.trim() === "") {
+      newText = header && !body.trimStart().startsWith("<!--") ? `${header}\n\n${body}\n` : `${body}\n`;
+    } else {
+      newText = `${oldText.replace(/\n+$/, "")}\n${body}\n`;
+    }
+  } else if (action === "replace") {
+    if (!exists) {
+      return { ok: false, error: `目标文件不存在（${path}），无法执行 replace。` };
+    }
+    const oldStr = typeof args?.old_text === "string" ? args.old_text.replace(/\r\n/g, "\n") : "";
+    if (oldStr.length === 0) {
+      return { ok: false, error: "action=replace 时必须提供非空的 old_text。" };
+    }
+    const hits = oldText.split(oldStr).length - 1;
+    if (hits === 0) {
+      return { ok: false, error: `在 ${path} 中未找到 old_text，请先读取原文确认精确文本。` };
+    }
+    if (hits > 1) {
+      return { ok: false, error: `old_text 在 ${path} 中命中了 ${hits} 处（不唯一），请补充上下文后再 replace。` };
+    }
+    const replaced = oldText.replace(oldStr, rawContent);
+    newText = replaced.length > 0 && !replaced.endsWith("\n") ? `${replaced}\n` : replaced;
+  }
+
+  if (Buffer.byteLength(newText) > MAX_WRITE_BYTES) {
+    return { ok: false, error: `写入后文件超过上限（${MAX_WRITE_BYTES} bytes）。` };
+  }
+
+  const { added, removed } = lineDiff(oldText, newText);
+  const guardTool = action === "replace" ? "edit" : "write";
+  const payload = {
+    hook: "dsh-memory/write-guard",
+    tool: guardTool,
+    path,
+    target: target.kind,
+    layer: target.layer,
+    oldChars: oldText.length,
+    newChars: newText.length,
+    oldText,
+    newText,
+    added,
+    removed,
+  };
+
+  let notes = [];
+  if (cfg.guard !== "off") {
+    let decided = runWriteRules({ ...payload, target });
+    if (cfg.guard === "full" && cfg.command) {
+      const ext = await runCommandHook(cfg.command, payload, cfg.timeoutMs);
+      decided = mergeDecisions(decided, ext);
+    }
+    notes = [...(decided.notes ?? [])];
+    auditLog({
+      event: "pre-execute",
+      tool: "memory_write",
+      path,
+      target: target.kind,
+      layer: target.layer,
+      decision: decided.decision,
+      ...(decided.reason ? { reason: decided.reason.slice(0, 500) } : {}),
+      ...(notes.length ? { notes } : {}),
+    });
+    if (decided.decision === "deny" || decided.decision === "ask") {
+      return { ok: false, decision: decided.decision, error: decided.reason || "写入被 dsh-memory 钩子拦截。" };
+    }
+  }
+
+  if (target.kind === "card") mkdirSync(CARDS_DIR, { recursive: true });
+  const saved = writeMemoryFile(path, newText);
+  auditLog({
+    event: "post-write",
+    tool: "memory_write",
+    path,
+    target: target.kind,
+    layer: target.layer,
+    added: added.length,
+    removed: removed.length,
+  });
+
+  if (newText.length > SHARD_WARN_CHARS) {
+    notes.push(`该分片当前 ${newText.length} 字符（超过建议上限 ${SHARD_WARN_CHARS}），后续可按子主题拆片。`);
+  }
+  return {
+    ok: true,
+    action,
+    path,
+    layer: target.layer,
+    kind: target.kind,
+    added: added.length,
+    removed: removed.length,
+    changed: saved.changed,
+    bytes: saved.bytes,
+    notes,
+  };
+}
+
+/** 渲染 memory_write 工具返回文本（首行带精确路径，便于活动投影精确关联文件）。 */
+function formatMemoryWriteResult(value) {
+  if (!value?.ok) return `写入记忆失败：${value?.error ?? "未知错误"}`;
+  const head = `已写入记忆：${value.path}（${value.action}，+${value.added}/−${value.removed} 行，${value.bytes} bytes${value.changed ? "" : "，内容无变化"}）`;
+  if (!Array.isArray(value.notes) || value.notes.length === 0) return head;
+  return `${head}\n提示：\n${value.notes.map((n) => `- ${n}`).join("\n")}`;
+}
+
 /**
- * 判定一次工具调用是否触及记忆管辖路径。
- * @param {string} name - 工具名。
- * @param {object} args - 已解析的调用参数。
- * @returns {{path:string,kind:string,layer:string,offset?:number}|null} 命中信息；null = 与记忆无关。
+ * 解包 dsh-agy-link 镜像工具 `agy_tool`，还原真实工具名与标准参数形状，
+ * 让 AGY 会话的记忆检索与读写也能正确进入回合记忆栏。
  */
-function toolMemoryHit(name, args) {
+function unwrapAgyToolCall(name, args) {
+  if (name !== "agy_tool" || !args || typeof args !== "object") return { name, args };
+  const rawTool = typeof args.tool === "string" ? args.tool.trim() : "";
+  if (rawTool === "") return { name, args };
+  const tool = rawTool.replace(/^mcp_dsh-tools-\d+_/, "");
+  const input = args.input && typeof args.input === "object" ? args.input : {};
+  if (tool === "memory_search" || tool === "memory_write") return { name: tool, args: input };
+  if (tool === "read_file" || tool === "view_file" || tool === "open_file" || tool === "read") {
+    const filePath = firstText(input.file_path, input.Path, input.path, input.AbsolutePath, input.TargetFile);
+    const offset = typeof input.offset === "number" ? input.offset : typeof input.StartLine === "number" ? input.StartLine : undefined;
+    return { name: "read", args: { file_path: filePath, ...(offset !== undefined ? { offset } : {}) } };
+  }
+  if (tool === "write_file" || tool === "write_to_file" || tool === "create_file" || tool === "write") {
+    const filePath = firstText(input.file_path, input.Path, input.path, input.TargetFile, input.AbsolutePath);
+    return { name: "write", args: { file_path: filePath } };
+  }
+  if (tool === "edit_file" || tool === "replace_file_content" || tool === "multi_replace_file_content" || tool === "replace_in_file" || tool === "edit") {
+    const filePath = firstText(input.file_path, input.Path, input.path, input.TargetFile, input.AbsolutePath);
+    return { name: "edit", args: { file_path: filePath } };
+  }
+  if (tool === "grep_search" || tool === "search_file_content" || tool === "grep") {
+    const dir = firstText(input.path, input.SearchPath, input.Path, input.Directory);
+    return { name: "grep", args: { path: dir } };
+  }
+  if (tool === "find_by_name" || tool === "search_files" || tool === "glob") {
+    const dir = firstText(input.path, input.SearchDirectory, input.Path, input.Directory);
+    return { name: "glob", args: { path: dir } };
+  }
+  if (tool === "run_command" || tool === "execute_command" || tool === "bash") {
+    const command = firstText(input.command, input.CommandLine, input.command_line, input.cmd);
+    return { name: "bash", args: { command } };
+  }
+  return { name: tool, args: input };
+}
+
+/**
+ * 判定一次工具调用是否触及记忆管辖路径（同时兼容原生工具与 dsh-agy-link 的 agy_tool 镜像）。
+ * @param {string} rawName - 工具名。
+ * @param {object} rawArgs - 已解析的调用参数。
+ * @returns {{path:string,kind:string,layer:string,offset?:number,tool?:string,label?:string,isWrite?:boolean}|null} 命中信息；null = 与记忆无关。
+ */
+function toolMemoryHit(rawName, rawArgs) {
+  if (!rawArgs || typeof rawArgs !== "object") return null;
+  const { name, args } = unwrapAgyToolCall(rawName, rawArgs);
   if (!args || typeof args !== "object") return null;
   // 自家检索工具：无单一文件 path，整轮记一条「记忆检索」（活动栏可见，不进文件明细）。
   // layer 现阶段记忆根只有全局/项目两层由检索结果各自携带，活动条目统一记 global 层。
   if (name === "memory_search") {
-    return { path: `${HOME}/.dsh/memory`, kind: "search", layer: "global", label: "记忆检索" };
+    return { path: `${HOME}/.dsh/memory`, kind: "search", layer: "global", label: "记忆检索", tool: "memory_search" };
+  }
+  if (name === "memory_write") {
+    const rawPath = firstText(args.path);
+    if (rawPath !== "") {
+      const p = normalizeToolPath(rawPath);
+      const hit = memoryTargetOf(p);
+      if (!hit || hit.kind === "plugin-internal" || hit.kind === "other" || hit.kind === "rules") return null;
+      return { path: p, kind: hit.kind, layer: hit.layer, tool: "memory_write", isWrite: true };
+    }
+    const layer = firstText(args.layer);
+    const fname = sanitizeMemoryFileName(args.file);
+    if (layer === "global" && fname !== "") {
+      return { path: `${TOPICS_DIR}/${fname}`, kind: "topic", layer: "global", tool: "memory_write", isWrite: true };
+    }
+    if (layer === "project") {
+      return {
+        path: `${HOME}/.dsh/memory/projects`,
+        kind: fname === "MEMORY.md" ? "project-index" : "project-body",
+        layer: "project",
+        label: fname !== "" ? activityLabel(fname) : "项目记忆",
+        tool: "memory_write",
+        isWrite: true,
+      };
+    }
+    if (layer === "card") {
+      return { path: CARDS_DIR, kind: "card", layer: "card", label: "卡片记忆", tool: "memory_write", isWrite: true };
+    }
+    return null;
   }
   if (name === "read" || name === "write" || name === "edit") {
     const hit = memoryTargetOf(args.file_path);
@@ -3508,6 +3830,8 @@ function toolMemoryHit(name, args) {
       path: args.file_path,
       kind: hit.kind,
       layer: hit.layer,
+      tool: name,
+      ...(name === "write" || name === "edit" ? { isWrite: true } : {}),
       ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
     };
   }
@@ -3516,10 +3840,10 @@ function toolMemoryHit(name, args) {
     // 对这两个工具它是合法且最常见的形态，放行；只挡 plugin-internal（audit.log/.bak）。
     const hit = memoryTargetOf(args.path);
     if (!hit || hit.kind === "plugin-internal") return null;
-    return { path: args.path, kind: hit.kind === "other" ? "topics-dir" : hit.kind, layer: hit.layer };
+    return { path: args.path, kind: hit.kind === "other" ? "topics-dir" : hit.kind, layer: hit.layer, tool: name };
   }
   if (name === "bash" && typeof args.command === "string" && mentionsMemoryPath(args.command)) {
-    return { path: `${HOME}/.dsh/memory`, kind: "other", layer: "global" };
+    return { path: `${HOME}/.dsh/memory`, kind: "other", layer: "global", tool: "bash" };
   }
   return null;
 }
@@ -3545,7 +3869,7 @@ function consumeActivityEvent(state, event) {
       }
     }
     const hit = toolMemoryHit(name, args);
-    if (hit) state.pending.set(callId, { turn, name, hit });
+    if (hit) state.pending.set(callId, { turn, name: hit.tool ?? name, hit });
     return;
   }
   if (event.type !== "tool/result") return;
@@ -3554,7 +3878,25 @@ function consumeActivityEvent(state, event) {
   const call = state.pending.get(callId);
   if (call === undefined) return;
   state.pending.delete(callId);
-  if (event.data.error !== undefined) return; // deny/失败不计入活动
+  if (event.data.error !== undefined || event.data?.message?.isError === true) return; // deny/失败不计入活动
+  const resultText = (event.data?.message?.content ?? [])
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("\n");
+  if (call.name === "memory_write" && resultText.startsWith("写入记忆失败：")) return;
+  let entryPath = call.hit.path;
+  let entryLabel = call.hit.label ?? activityLabel(entryPath);
+  if (call.name === "memory_write") {
+    const m = /^已写入记忆：([^\n（(]+)/.exec(resultText);
+    if (m && m[1]) {
+      const resolvedPath = m[1].trim();
+      const targetHit = memoryTargetOf(resolvedPath);
+      if (targetHit) {
+        entryPath = resolvedPath;
+        entryLabel = activityLabel(resolvedPath);
+      }
+    }
+  }
   let activity = state.byTurn.get(call.turn);
   if (activity === undefined) {
     activity = { turn: call.turn, reads: [], writes: [] };
@@ -3562,14 +3904,14 @@ function consumeActivityEvent(state, event) {
   }
   const entry = {
     tool: call.name,
-    path: call.hit.path,
-    // label 覆盖仅限 memory_search 分支（hit.label 只在那儿有），其余路径走文件名推导
-    label: call.hit.label ?? activityLabel(call.hit.path),
+    path: entryPath,
+    // label 覆盖仅限 memory_search 与未解析路径前的兜底，其余路径走文件名推导
+    label: entryLabel,
     kind: call.hit.kind,
     layer: call.hit.layer,
     ...(call.hit.offset !== undefined ? { offset: call.hit.offset } : {}),
   };
-  (call.name === "write" || call.name === "edit" ? activity.writes : activity.reads).push(entry);
+  (call.hit.isWrite || call.name === "write" || call.name === "edit" || call.name === "memory_write" ? activity.writes : activity.reads).push(entry);
 }
 
 /**
@@ -3805,6 +4147,64 @@ export function apply(ctx) {
           },
         }),
       "dsh-memory: memory_search tool",
+    );
+    ctx.effect(
+      () =>
+        toolCtx.tools.register({
+          name: "memory_write",
+          description:
+            "向长期记忆写入或更新条目（全局主题分片 / 当前项目记忆 / 角色卡记忆），由宿主原子落盘并自动执行格式、日期、凭据与角色卡隔离校验、写入审计日志。" +
+            "当你得到可复用的结论、用户偏好、环境事实或坑与成因时调用（勿记过程叙述或凭据明文）；" +
+            "支持 append（末尾追加，文件不存在则新建）、replace（就地替换过时原文，不留变迁史）、create（新建分片，已存在则拒绝）。",
+          parameters: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["append", "replace", "create"],
+                description:
+                  "写入动作：append = 向目标分片末尾追加（不存在时新建）；replace = 就地替换唯一命中的 old_text；create = 新建分片（已存在则拒绝）。",
+              },
+              layer: {
+                type: "string",
+                enum: ["global", "project", "card"],
+                description:
+                  "目标记忆层（传 path 时可省略）：global = 全局主题分片 ~/.dsh/memory/topics/<file>；project = 当前项目记忆；card = 当前角色卡召唤的专属卡片记忆。",
+              },
+              file: {
+                type: "string",
+                description:
+                  "分片文件名（如 plugin-notes.md、MEMORY.md，省略 .md 自动补齐；不含斜杠或 ..）。layer=global 必填；layer=project 目录形态时必填，单文件形态可省。",
+              },
+              path: {
+                type: "string",
+                description:
+                  "可选：记忆文件的绝对路径或 ~/ 路径（须位于 ~/.dsh/memory/ 内，优先级高于 layer+file；适合刚从 memory_search 拿到精确路径时直接传）。",
+              },
+              content: {
+                type: "string",
+                description:
+                  "要写入的正文。条目格式 `- [YYYY-MM-DD] 事实`（MEMORY.md 索引行格式 `- [标题](文件.md) — 摘要`）；replace 时为替换后的新文本。",
+              },
+              old_text: {
+                type: "string",
+                description: "仅 action=replace 时必填：文件中待替换的精确原文片段（须唯一命中）。",
+              },
+              header: {
+                type: "string",
+                description:
+                  "可选：仅新建分片时写入文件首行的路由注释，例如 `<!-- 片名 · 关键词1、关键词2 -->`。",
+              },
+            },
+            required: ["action", "content"],
+          },
+          output: {
+            schema: { type: "object", additionalProperties: true },
+            render: (_args, value) => [{ type: "text", text: formatMemoryWriteResult(value) }],
+          },
+          execute: async (args, exec) => executeMemoryWrite(args, exec),
+        }),
+      "dsh-memory: memory_write tool",
     );
   });
 }
