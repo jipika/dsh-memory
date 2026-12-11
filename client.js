@@ -1,5 +1,12 @@
 (() => {
   try {
+    /* 反向代理可能把 DSH 挂在子路径下（如 /dsh/）；绝对根路径会绕过挂载前缀，
+       导致请求丢失该前缀限定的会话。按文档基准解析 host 路由即可同时兼容根路径。 */
+    function memoryApi(path) {
+      var url = new URL("dsh-memory" + path, document.baseURI);
+      return url.pathname + url.search;
+    }
+
     /* dsh-memory client half —— 「设置 → 记忆」控制面板。
        三层内容：全局规则文件（~/.dsh/AGENTS.md）、全局记忆、按项目的记忆。
        每层一个开关（规则层没有开关），点标题就地展开：可看正文、也可直接编辑并保存。
@@ -158,7 +165,7 @@
             };
           };
           var load = function () {
-            return fetch("/dsh-memory/settings", { headers: { accept: "application/json" } })
+            return fetch(memoryApi("/settings"), { headers: { accept: "application/json" } })
               .then(function (r) { return r.json(); })
               .then(function (d) {
                 if (!d || d.ok !== true) throw new Error("settings route refused");
@@ -174,7 +181,7 @@
             var patch = pending;
             pending = {};
             if (Object.keys(patch).length === 0) return Promise.resolve();
-            return fetch("/dsh-memory/settings", {
+            return fetch(memoryApi("/settings"), {
               method: "POST",
               headers: { "content-type": "application/json", "x-dsh-memory": "1" },
               body: JSON.stringify({ patch: patch }),
@@ -307,7 +314,7 @@
           var load = function (target) {
             var seq = ++requestSeq;
             setLayer({ status: "loading", files: [], error: "" });
-            fetch("/dsh-memory/content?target=" + encodeURIComponent(target))
+            fetch(memoryApi("/content?target=" + encodeURIComponent(target)))
               .then(function (r) {
                 return r.json().then(function (j) {
                   if (!r.ok || !j || j.ok !== true) throw new Error((j && j.error) || ("HTTP " + r.status));
@@ -337,7 +344,7 @@
           var save = function (target, name, text) {
             var key = keyOf(target, name);
             setSaveState({ status: "saving", text: "保存中…" });
-            fetch("/dsh-memory/write", {
+            fetch(memoryApi("/write"), {
               method: "POST",
               headers: { "content-type": "application/json", "x-dsh-memory": "1" },
               body: JSON.stringify({ target: target, file: name, text: text }),
@@ -900,7 +907,7 @@
             var alive = true;
             setActivity(undefined);
             var sid = props.sessionId ? "&sessionId=" + encodeURIComponent(props.sessionId) : "";
-            fetch("/dsh-memory/activity?turn=" + number + sid, { headers: { accept: "application/json" } })
+            fetch(memoryApi("/activity?turn=" + number + sid), { headers: { accept: "application/json" } })
               .then(function (r) { return r.json(); })
               .then(function (d) {
                 if (alive) setActivity(d && d.ok && d.activity ? d.activity : null);

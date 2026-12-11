@@ -33,6 +33,7 @@ const check = (ok, label) => results.push({ ok, label });
 // ── 环境替身 ────────────────────────────────────────────────────────────────
 const styleTags = [];
 globalThis.document = {
+  baseURI: "http://x/",
   head: { appendChild: (el) => styleTags.push(el) },
   createElement: () => ({ id: "", textContent: "", dataset: {} }),
   getElementById: () => null,
