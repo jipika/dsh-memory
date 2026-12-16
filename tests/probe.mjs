@@ -1784,6 +1784,105 @@ console.log(JSON.stringify({
         enStrings.includes("Prompt & tool language") && enStrings.includes("Follow DSH language (default)"),
         "i18n: en 模式下设置面板渲染提示词语言三态开关",
       );
+
+      // 回归（DSH 0.3.0-rc.2 Cordis 严格 inject 守卫）：inject 仅声明 ["slots"]，直接读 ctx.locale 必须抛错。
+      // ① 宿主已注册 locale：必须经 ctx.get("locale") 拿到服务，绝不触发 ctx.locale getter
+      const strictRegs = [];
+      const strictCleanups = [];
+      let strictErr = null;
+      activeLocale = "en";
+      globalThis.window = {
+        __ModuleLoader__: {
+          load: ({ factory }) => {
+            const mod = factory((spec) => {
+              if (spec === "react") return i18nReact;
+              throw new Error("unexpected require " + spec);
+            });
+            const strictCtx = {
+              get locale() {
+                throw new Error('cannot get property "locale" without inject');
+              },
+              get(name) {
+                return name === "locale" ? mockLocale : undefined;
+              },
+              slots: { inject: (_s, fn) => fn(), register: (o, C) => strictRegs.push({ o, C }) },
+              effect: (fn) => { const d = fn(); if (typeof d === "function") strictCleanups.push(d); },
+            };
+            try {
+              mod.apply(strictCtx);
+            } catch (err) {
+              strictErr = err;
+            }
+          },
+        },
+      };
+      new Function(readFileSync(new URL("../client.js", import.meta.url), "utf8"))();
+      check(strictErr === null, `i18n-cordis: 严格 inject 守卫下 apply 不抛错（实际 ${strictErr?.message ?? "ok"}）`);
+      check(
+        strictRegs.length === 2 &&
+          strictRegs[0].o.name === "settings.section" &&
+          strictRegs[0].o.locale === "dsh-memory" &&
+          strictRegs[0].o.label() === "Memory" &&
+          strictRegs[1].o.name === "conversation.chat.turnTail" &&
+          strictRegs[1].o.locale === "dsh-memory",
+        "i18n-cordis: 经 ctx.get('locale') 正常注册 settings.section 与 turnTail 并输出英文标题",
+      );
+      for (const fn of strictCleanups) fn();
+
+      // ② 宿主尚无 locale（ctx.get("locale") 返回 undefined）：绝不回退读 ctx.locale，面板仍正常注册；延迟 inject 后再附着
+      const deferredRegs = [];
+      const deferredCleanups = [];
+      let deferredInjectCb = null;
+      let deferredErr = null;
+      globalThis.window = {
+        __ModuleLoader__: {
+          load: ({ factory }) => {
+            const mod = factory((spec) => {
+              if (spec === "react") return i18nReact;
+              throw new Error("unexpected require " + spec);
+            });
+            const strictNoLocaleCtx = {
+              get locale() {
+                throw new Error('cannot get property "locale" without inject');
+              },
+              get() {
+                return undefined;
+              },
+              inject(deps, fn) {
+                if (Array.isArray(deps) && deps.includes("locale")) deferredInjectCb = fn;
+              },
+              slots: { inject: (_s, fn) => fn(), register: (o, C) => deferredRegs.push({ o, C }) },
+              effect: (fn) => { const d = fn(); if (typeof d === "function") deferredCleanups.push(d); },
+            };
+            try {
+              mod.apply(strictNoLocaleCtx);
+            } catch (err) {
+              deferredErr = err;
+            }
+          },
+        },
+      };
+      new Function(readFileSync(new URL("../client.js", import.meta.url), "utf8"))();
+      check(deferredErr === null, `i18n-cordis: ctx.get('locale') 返回 undefined 时绝不回退读 ctx.locale（实际 ${deferredErr?.message ?? "ok"}）`);
+      check(
+        deferredRegs.length === 2 &&
+          deferredRegs[0].o.name === "settings.section" &&
+          deferredRegs[0].o.label === "记忆" &&
+          deferredRegs[1].o.name === "conversation.chat.turnTail",
+        "i18n-cordis: 无同步 locale 时面板与回合记忆栏正常降级注册",
+      );
+      check(typeof deferredInjectCb === "function", "i18n-cordis: 无同步 locale 时挂上延迟 ctx.inject(['locale'])");
+      deferredInjectCb({
+        get locale() {
+          throw new Error('cannot get property "locale" without inject');
+        },
+        get(name) {
+          return name === "locale" ? mockLocale : undefined;
+        },
+        effect: (fn) => { const d = fn(); if (typeof d === "function") deferredCleanups.push(d); },
+      });
+      check(registeredDicts.has("dsh-memory"), "i18n-cordis: 延迟 inject 回调触发后成功注册 dsh-memory 词典");
+      for (const fn of deferredCleanups) fn();
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.window = prevWindow;

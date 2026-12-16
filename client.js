@@ -1325,11 +1325,11 @@
 
         function resolveLocaleService(ctx) {
           if (!ctx) return null;
-          if (ctx.locale && typeof ctx.locale.register === "function") return ctx.locale;
           if (typeof ctx.get === "function") {
             var svc = ctx.get("locale");
-            if (svc && typeof svc.register === "function") return svc;
+            return svc && typeof svc.register === "function" ? svc : null;
           }
+          if (ctx.locale && typeof ctx.locale.register === "function") return ctx.locale;
           return null;
         }
 
