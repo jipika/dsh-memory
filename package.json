@@ -44,5 +44,6 @@
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
-  }
+  },
+  "homepage": "https://github.com/jipika/dsh-memory#readme"
 }
