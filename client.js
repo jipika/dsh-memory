@@ -33,6 +33,9 @@
         function normInjectMode(raw) {
           return INJECT_MODES.indexOf(raw) >= 0 ? raw : "map";
         }
+        function normPromptLocale(raw) {
+          return raw === "zh" || raw === "en" ? raw : "auto";
+        }
 
         /* ── 多语言词典（issue #3，对齐 @deepseek-ai/dsh-client-locale 的 zh + en 基准）── */
         var LOCALE_NS = "dsh-memory";
@@ -118,6 +121,11 @@
           "budget.charLabel": "字符预算",
           "budget.charTitle": "自定义上限（字符，0 = 不限制）",
           "budget.unlimited": "不限制",
+          "promptLocale.label": "提示词语言",
+          "promptLocale.desc": "控制注入系统提示词的片级地图、指针、纪律块与 memory_search / memory_write 工具描述的语言（默认跟随 DSH 语言）。",
+          "promptLocale.auto": "跟随 DSH 语言（默认）",
+          "promptLocale.zh": "中文",
+          "promptLocale.en": "English",
 
           "group.hooks": "写入 / 读取钩子",
           "hooks.desc":
@@ -233,6 +241,11 @@
           "budget.charLabel": "Character budget",
           "budget.charTitle": "Custom limit (characters; 0 = unlimited)",
           "budget.unlimited": "Unlimited",
+          "promptLocale.label": "Prompt & tool language",
+          "promptLocale.desc": "Controls the language of injected shard maps, pointers, discipline rules, and memory_search / memory_write tool descriptions (follows DSH language by default).",
+          "promptLocale.auto": "Follow DSH language (default)",
+          "promptLocale.zh": "中文",
+          "promptLocale.en": "English",
 
           "group.hooks": "Write / read hooks",
           "hooks.desc":
@@ -431,6 +444,7 @@
             injectHookCommand: "",
             audit: true,
             turnTail: true,
+            promptLocale: "auto",
           };
           var state = { value: DEFAULT_VALUE, projects: [], dshHome: "~/.dsh", status: "loading", writable: true };
           var listeners = new Set();
@@ -462,6 +476,7 @@
                 injectHookCommand: typeof v.injectHookCommand === "string" ? v.injectHookCommand : "",
                 audit: v.audit !== false,
                 turnTail: v.turnTail !== false,
+                promptLocale: normPromptLocale(v.promptLocale),
               },
               projects: Array.isArray(projects) ? projects : state.projects,
               dshHome: typeof dshHome === "string" && dshHome.trim().length > 0 ? dshHome.trim() : state.dshHome,
@@ -591,6 +606,7 @@
           var maxCharsValue = Number.isFinite(value.maxChars) ? value.maxChars : 24000;
           var injectModeValue = normInjectMode(value.injectMode);
           var indexBudgetValue = Number.isFinite(value.indexBudget) ? value.indexBudget : 12000;
+          var promptLocaleValue = normPromptLocale(value.promptLocale);
           // 钩子子系统（host 半归一化的同名字段；这里只读值渲染 UI）
           var writeGuardValue = value.writeGuard === "off" || value.writeGuard === "full" ? value.writeGuard : "rules";
           var disciplineValue = value.discipline !== false;
@@ -1058,6 +1074,28 @@
                       }),
                     ),
                   ),
+              react.createElement(
+                "div",
+                { className: "dm-chips" },
+                react.createElement("span", { className: "dm-limit-desc" }, t("promptLocale.label")),
+                [
+                  ["auto", t("promptLocale.auto")],
+                  ["zh", t("promptLocale.zh")],
+                  ["en", t("promptLocale.en")],
+                ].map(function (pair) {
+                  return react.createElement(
+                    "button",
+                    {
+                      key: pair[0],
+                      type: "button",
+                      className: promptLocaleValue === pair[0] ? "dm-chip dm-chip-on" : "dm-chip",
+                      onClick: function () { return setting.set("promptLocale", pair[0]); },
+                    },
+                    pair[1],
+                  );
+                }),
+              ),
+              react.createElement("p", { className: "dm-limit-desc" }, t("promptLocale.desc")),
             ),
             react.createElement("h3", { className: "dm-group-title" }, t("group.hooks")),
             react.createElement(

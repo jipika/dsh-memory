@@ -1780,9 +1780,114 @@ console.log(JSON.stringify({
 
       for (const fn of cleanups) fn();
       check(disposedCount >= 1 && !registeredDicts.has("dsh-memory"), "i18n: effect 卸载时释放词典注册");
+      check(
+        enStrings.includes("Prompt & tool language") && enStrings.includes("Follow DSH language (default)"),
+        "i18n: en 模式下设置面板渲染提示词语言三态开关",
+      );
     } finally {
       globalThis.fetch = prevFetch;
       globalThis.window = prevWindow;
+    }
+
+    // ── 服务端提示词、工具描述、钩子与检索输出双语回归测试 ────────────────────
+    check(host.normalizePromptLocale("en") === "en" && host.normalizePromptLocale("zh") === "zh" && host.normalizePromptLocale("bad") === "auto", "i18n-host: normalizePromptLocale 归一化正确");
+    check(host.resolvePromptLocale({ promptLocale: "en" }) === "en", "i18n-host: 显式 promptLocale=en 生效");
+    check(host.resolvePromptLocale({ promptLocale: "zh" }) === "zh", "i18n-host: 显式 promptLocale=zh 生效");
+
+    const enDefs = host.buildToolDefinitions("en");
+    const zhDefs = host.buildToolDefinitions("zh");
+    check(
+      enDefs.memorySearch.description.includes("Search long-term memory") &&
+        enDefs.memoryWrite.description.includes("Write or update entries in long-term memory") &&
+        zhDefs.memorySearch.description.includes("按相关度检索长期记忆"),
+      "i18n-host: memory_search 与 memory_write 工具描述中英文齐备",
+    );
+
+    check(
+      host.maplessPointer("en").includes("Global memory") && host.disciplineBlock("map", "en").includes("Memory discipline"),
+      "i18n-host: mapless 指针块与纪律块支持英文输出",
+    );
+
+    const enWriteRes = host.formatMemoryWriteResult({ ok: true, path: `${HOME}/.dsh/memory/topics/demo.md`, action: "append", added: 1, removed: 0, bytes: 42, changed: true, notes: [] }, "en");
+    check(enWriteRes.startsWith("Memory saved: "), "i18n-host: memory_write 英文渲染以 Memory saved: 开头");
+    const enRuleDeny = host.runWriteRules({ target: { kind: "plugin-internal" } }, "en");
+    check(enRuleDeny.decision === "deny" && enRuleDeny.reason.includes("internal plugin file"), "i18n-host: write-guard 规则拒绝支持英文");
+
+    // 端到端验证：cordis.patch.yml 含 locale.preference: en（及 pt-BR）时，auto 模式自动输出英文提示词与英文工具定义，并支持热切语言
+    const i18nDshRoot = mkdtempSync(join(tmpdir(), "dsh-memory-i18n-host-"));
+    try {
+      const i18nChild = childJson(
+        runChild(
+          { HOME, DSH_HOME: i18nDshRoot },
+          `
+const { mkdirSync, writeFileSync } = await import("node:fs");
+mkdirSync(host.DSH_HOME + "/memory/topics", { recursive: true });
+writeFileSync(host.DSH_HOME + "/cordis.patch.yml", "locale:\\n  preference: en\\n");
+writeFileSync(
+  host.DSH_HOME + "/memory/topics/demo.md",
+  "<!-- Demo Topic · alpha, beta -->\\n" + Array.from({ length: 15 }, (_, i) => "- [2026-06-01] fact number " + i).join("\\n") + "\\n",
+);
+let sectionFn = null;
+const registeredTools = [];
+let disposedTools = 0;
+let livePref = "en";
+const listeners = new Map();
+host.apply({
+  inject: (deps, fn) => {
+    if (deps.includes("settings")) {
+      fn({ settings: { describe: () => [{ ns: "locale", value: { preference: livePref } }] } });
+    }
+    if (deps.includes("tools")) {
+      fn({
+        tools: {
+          register: (def) => {
+            registeredTools.push({ name: def.name, description: def.description });
+            return () => { disposedTools += 1; };
+          },
+        },
+      });
+    }
+  },
+  effect: (fn) => fn(),
+  on: (event, fn) => { listeners.set(event, fn); return () => {}; },
+  systemPrompt: { section: (s) => { sectionFn = s.text; return () => {}; } },
+});
+const mapPrompt = sectionFn({});
+host.updateSettings({ injectMode: "mapless" });
+const maplessPrompt = sectionFn({});
+host.updateSettings({ injectMode: "index" });
+const indexPrompt = sectionFn({});
+const searchEn = host.formatSearchResults(host.searchMemory("fact number 1", { cwd: "" }));
+// 热切换到 zh：settings/document-updated 触发工具重注册为中文
+livePref = "zh";
+listeners.get("settings/document-updated")?.("locale");
+const zhPrompt = sectionFn({});
+// 切到 pt-BR（非中文语言）应自动映射为 en
+livePref = "pt-BR";
+listeners.get("settings/document-updated")?.("locale");
+const ptResolved = host.resolvePromptLocale();
+console.log(JSON.stringify({
+  mapHasEnHeader: mapPrompt.includes("Global memory") && mapPrompt.includes("Map mode.") && mapPrompt.includes("Keywords:") && mapPrompt.includes("Memory discipline"),
+  mapNoZhHeader: !mapPrompt.includes("地图模式") && !mapPrompt.includes("记忆纪律"),
+  maplessHasEn: maplessPrompt.includes("Global memory (local") && maplessPrompt.includes("[Search first]"),
+  indexHasEn: indexPrompt.includes("Index mode.") && indexPrompt.includes("Layer:"),
+  searchHasEn: searchEn.includes("memory_search:") && searchEn.includes("hits"),
+  initialToolEn: registeredTools[0]?.description?.includes("Search long-term memory") === true,
+  hotSwitchedToZh: disposedTools >= 2 && registeredTools.some((t) => t.name === "memory_search" && t.description.includes("按相关度检索长期记忆")),
+  zhPromptRestored: zhPrompt.includes("全局记忆") && zhPrompt.includes("记忆纪律"),
+  ptMapsToEn: ptResolved === "en",
+}));
+`,
+        ),
+      );
+      check(i18nChild.mapHasEnHeader === true && i18nChild.mapNoZhHeader === true, "i18n-host: locale.preference=en 时 map 档注入全英文地图与英文纪律块");
+      check(i18nChild.maplessHasEn === true && i18nChild.indexHasEn === true, "i18n-host: mapless 与 index 档同步输出英文指针/索引");
+      check(i18nChild.searchHasEn === true, "i18n-host: memory_search 结果格式化跟随输出英文");
+      check(i18nChild.initialToolEn === true, "i18n-host: 启动时按 locale.preference=en 注册英文工具描述");
+      check(i18nChild.hotSwitchedToZh === true && i18nChild.zhPromptRestored === true, "i18n-host: DSH 语言热切换到 zh 时工具与提示词实时切回中文");
+      check(i18nChild.ptMapsToEn === true, "i18n-host: 非中文语言（如 pt-BR）自动回退到 en 提示词");
+    } finally {
+      rmSync(i18nDshRoot, { recursive: true, force: true });
     }
   }
 }
