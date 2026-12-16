@@ -11,10 +11,23 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
-const HOME = homedir();
-const MEM = `${HOME}/.dsh/memory.md`;
-const TOPICS = `${HOME}/.dsh/memory/topics`;
+function resolveDshHome() {
+  const raw = typeof process.env.DSH_HOME === "string" ? process.env.DSH_HOME.trim() : "";
+  if (raw.length > 0) {
+    if (raw === "~") return resolve(homedir());
+    if (raw.startsWith("~/") || raw.startsWith("~\\")) return resolve(join(homedir(), raw.slice(2)));
+    return resolve(raw);
+  }
+  return resolve(join(homedir(), ".dsh"));
+}
+
+const DEFAULT_DSH_HOME = resolve(join(homedir(), ".dsh"));
+const DSH_HOME = resolveDshHome();
+const DSH_HOME_DISPLAY = DSH_HOME === DEFAULT_DSH_HOME ? "~/.dsh" : DSH_HOME;
+const MEM = join(DSH_HOME, "memory.md");
+const TOPICS = join(DSH_HOME, "memory", "topics");
 const WRITE = process.argv.includes("--write");
 
 /** 行号 → 分片。人工分类结果。 */
@@ -139,18 +152,18 @@ mkdirSync(TOPICS, { recursive: true });
 for (const f of files) writeFileSync(`${TOPICS}/${f.shard}.md`, f.content, "utf8");
 
 const nav = [
-  "<!-- 本文件已改为索引导航；正文分片在 ~/.dsh/memory/topics/*.md —— 由 dsh-memory 插件注入。 -->",
+  `<!-- 本文件已改为索引导航；正文分片在 ${DSH_HOME_DISPLAY}/memory/topics/*.md —— 由 dsh-memory 插件注入。 -->`,
   `<!-- 备份：${MEM}.bak-${stamp}　迁出：${totalChars} 字符 / ${files.reduce((n, f) => n + f.count, 0)} 条 -->`,
   "",
   "# 全局记忆导航",
   "",
-  "正文已按主题分片到 `~/.dsh/memory/topics/`。**新记忆写进对应的片**（追加一行 `- [YYYY-MM-DD] 事实`）：",
+  `正文已按主题分片到 \`${DSH_HOME_DISPLAY}/memory/topics/\`。**新记忆写进对应的片**（追加一行 \`- [YYYY-MM-DD] 事实\`）：`,
   "",
   "| 主题 | 条数 | 文件 |",
   "| --- | --- | --- |",
   ...files.map((f) => `| ${f.title} | ${f.count} | [${f.shard}.md](topics/${f.shard}.md) |`),
   "",
-  "旧版全文备份：`memory.md.bak-" + stamp + "`（归档到 `~/.dsh/memory-archive.md` 也行）",
+  `旧版全文备份：\`memory.md.bak-${stamp}\`（归档到 \`${DSH_HOME_DISPLAY}/memory-archive.md\` 也行）`,
   "",
 ].join("\n");
 writeFileSync(MEM, nav, "utf8");

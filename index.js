@@ -114,7 +114,7 @@ function normalizePathText(raw) {
 }
 
 /**
- * 把工具参数 / shell 里的路径统一成可比较形态：归一化 + 展开 `~`、`$HOME`、`%USERPROFILE%`。
+ * 把工具参数 / shell 里的路径统一成可比较形态：归一化 + 展开 `~`、`$HOME`、`%USERPROFILE%`、`$DSH_HOME`、`%DSH_HOME%`。
  * @param {unknown} raw - 路径文本。
  * @returns {string} 归一化路径；空输入返回空串。
  */
@@ -122,13 +122,22 @@ function normalizeToolPath(raw) {
   let s = normalizePathText(raw);
   if (s.length === 0) return "";
   s = s
-    .replace(/^\$\{HOME\}(?=\/)/, () => HOME)
-    .replace(/^\$HOME(?=\/)/, () => HOME)
-    .replace(/^%USERPROFILE%(?=\/)/i, () => HOME)
-    .replace(/^\$env:USERPROFILE(?=\/)/i, () => HOME);
+    .replace(/^\$\{DSH_HOME\}(?=\/|$)/, () => DSH_HOME)
+    .replace(/^\$DSH_HOME(?=\/|$)/, () => DSH_HOME)
+    .replace(/^%DSH_HOME%(?=\/|$)/i, () => DSH_HOME)
+    .replace(/^\$env:DSH_HOME(?=\/|$)/i, () => DSH_HOME)
+    .replace(/^\$\{HOME\}(?=\/|$)/, () => HOME)
+    .replace(/^\$HOME(?=\/|$)/, () => HOME)
+    .replace(/^%USERPROFILE%(?=\/|$)/i, () => HOME)
+    .replace(/^\$env:USERPROFILE(?=\/|$)/i, () => HOME);
   if (s === "~") return HOME;
   if (s.startsWith("~/")) return `${HOME}${s.slice(1)}`;
   return s;
+}
+
+/** 归一化路径是否已是绝对路径（POSIX `/`、UNC `//` 或 Windows 盘符 `C:/`）。 */
+function isAbsoluteNormalized(p) {
+  return p.startsWith("/") || /^[A-Za-z]:(?:\/|$)/.test(p);
 }
 
 /**
@@ -160,6 +169,35 @@ function resolveHome() {
 }
 
 const HOME = resolveHome();
+
+/**
+ * 解析 DSH 数据根目录：与 DSH 官方 `@deepseek-ai/dsh-home-paths` 的 `resolveDshHome()` 对齐（issue #2）。
+ *
+ * 优先级：非空 `$DSH_HOME` > `${HOME}/.dsh`。空串或纯空白的 `$DSH_HOME` 视为未设置，
+ * 绝不回落到 cwd；支持展开 `~` / `~/` / `~\` 与 Windows 盘符路径，并归一化为正斜杠。
+ * @param {Record<string, string | undefined>} [env=process.env] - 环境变量表。
+ * @param {string} [baseHome=HOME] - 回退与 `~` 展开使用的用户 home。
+ * @returns {string} 归一化后的 DSH 根目录。
+ */
+function resolveDshHome(env = process.env, baseHome = HOME) {
+  const raw = firstText(env?.DSH_HOME);
+  if (raw.length > 0) {
+    let expanded = normalizePathText(raw);
+    if (expanded === "~") expanded = baseHome;
+    else if (expanded.startsWith("~/")) expanded = baseHome ? `${baseHome}${expanded.slice(1)}` : expanded;
+    if (expanded.length > 0) {
+      return isAbsoluteNormalized(expanded) ? expanded : normalizePathText(resolve(expanded));
+    }
+  }
+  return normalizePathText(`${baseHome}/.dsh`);
+}
+
+const DSH_HOME = resolveDshHome();
+
+/** 在 DSH 根目录下拼接子路径并归一化（兼容 `D:/`、`/`、UNC 根不产生双斜杠）。 */
+function dshPath(...parts) {
+  return normalizePathText([DSH_HOME, ...parts].join("/"));
+}
 
 /**
  * 路径比较是否忽略大小写：Windows / macOS 默认文件系统都不区分大小写；
@@ -199,11 +237,21 @@ function isUnderPath(child, root) {
   return key === base || key.startsWith(`${base}/`);
 }
 
+/** 默认 DSH 根目录与面向提示词/面板的展示路径（未改 DSH_HOME 时保持 `~/.dsh`，改了则显示真实路径）。 */
+const DEFAULT_DSH_HOME = normalizePathText(`${HOME}/.dsh`);
+const DSH_HOME_DISPLAY = samePath(DSH_HOME, DEFAULT_DSH_HOME) ? "~/.dsh" : DSH_HOME;
+
+/** 记忆子目录根。 */
+const MEMORY_ROOT = dshPath("memory");
+
 /** 全局层记忆文件。 */
-const GLOBAL_MEMORY = `${HOME}/.dsh/memory.md`;
+const GLOBAL_MEMORY = dshPath("memory.md");
 
 /** 全局记忆的分片目录：存在且含 .md 时启用「索引 + 主题文件」注入。 */
-const TOPICS_DIR = `${HOME}/.dsh/memory/topics`;
+const TOPICS_DIR = dshPath("memory", "topics");
+
+/** 审计日志文件。 */
+const AUDIT_LOG_PATH = dshPath("memory", "audit.log");
 
 /** 索引里单条标题的最大字符数。 */
 const TITLE_MAX = 80;
@@ -271,11 +319,11 @@ const BROAD_HIT_HINT = 50;
  */
 const MAPLESS_POINTER = [
   "<!-- 全局记忆（本机 · 按需检索；正文与目录都不在提示词里）",
-  "     根目录：~/.dsh/memory/topics/。本档砍掉的**只是这一层的常驻地图**（片数一多就是几万字符、每轮都付）。",
+  `     根目录：${DSH_HOME_DISPLAY}/memory/topics/。本档砍掉的**只是这一层的常驻地图**（片数一多就是几万字符、每轮都付）。`,
   "     片级线索改由 memory_search 每次按 query 现算 —— 看它返回里的「相关记忆片」段，那就是路由地图。",
   "     三步：① memory_search query=\"<任务关键词>\" → ② 读「片名 + 关键词」判断该读哪片",
   "           → ③ read path=<命中片路径> offset=<行号> limit=<条数> 取原文。",
-  "     搜不到不等于没有：换词再搜（中文口语 ↔ 英文专名最容易搜偏），仍无命中才用 grep 扫 ~/.dsh/memory/topics。",
+  `     搜不到不等于没有：换词再搜（中文口语 ↔ 英文专名最容易搜偏），仍无命中才用 grep 扫 ${DSH_HOME_DISPLAY}/memory/topics。`,
   "     注：项目记忆在本档**同样不常驻** —— 目录形态的人写索引（MEMORY.md + 每片摘要）只给一行指针，",
   "     摘要仍是检索语料；只有单文件形态的小项目层才按地图 / 逐条内联。 -->",
 ].join("\n");
@@ -386,10 +434,10 @@ const INDEX_PER_SHARD_LADDER = [8, 5, 3, 2, 1, 0];
 const MAP_INLINE_MAX_ENTRIES = 12;
 
 /** 项目层记忆目录。 */
-const PROJECT_DIR = `${HOME}/.dsh/memory/projects`;
+const PROJECT_DIR = dshPath("memory", "projects");
 
 /** 卡片记忆层目录：角色卡召唤会话的剧情/世界事实落在这里，与全局/项目层完全隔离。 */
-const CARDS_DIR = `${HOME}/.dsh/memory/cards`;
+const CARDS_DIR = dshPath("memory", "cards");
 
 /** 卡片记忆的注入预算（字符）。卡片记忆是小体量正文，独立于 maxChars 之外。 */
 const DEFAULT_CARD_BUDGET = 4000;
@@ -399,10 +447,10 @@ const DEFAULT_CARD_BUDGET = 4000;
  * 本插件【只读】它判定「当前会话是否处于角色卡召唤中」；不写、不迁移、不清 ——
  * 生命周期完全归 dsh-card-summon 管。环境变量与其 state.js 同名同语义（测试隔离用）。
  */
-const CARD_SUMMON_STATE = process.env.DSH_CARD_SUMMON_STATE?.trim() || `${HOME}/.dsh/card-summon`;
+const CARD_SUMMON_STATE = process.env.DSH_CARD_SUMMON_STATE?.trim() || dshPath("card-summon");
 
 /** 全局规则文件所在目录（DSH home）。 */
-const RULES_DIR = `${HOME}/.dsh`;
+const RULES_DIR = DSH_HOME;
 
 /** 可查看/编辑的全局规则文件（DSH 原生的全局指令文件就是 ~/.dsh/AGENTS.md）。 */
 const RULE_FILES = ["AGENTS.md"];
@@ -449,6 +497,9 @@ function readAgentCwd(agent) {
 
 // 钩子子系统的纯函数与处理器：导出仅供 tests/probe.mjs 直测（host 半边自包含，无副作用）。
 export {
+  DSH_HOME,
+  DSH_HOME_DISPLAY,
+  resolveDshHome,
   memoryTargetOf,
   slugOf,
   normalizePathText,
@@ -509,7 +560,7 @@ export {
  * （`@deepseek-ai/dsh-settings` 只导出 SettingsForms，旧 register/scope 已不存在），
  * 而插件自持一个小文件与宿主版本无关 —— 注入与钩子每次现读，改完立刻生效。
  */
-const SETTINGS_PATH = `${HOME}/.dsh/memory/settings.json`;
+const SETTINGS_PATH = dshPath("memory", "settings.json");
 
 /**
  * 注入档位名的归一（v0.9.4 抽成单函数：原来同样的三元链散在 host 1 处 + client 2 处，
@@ -585,7 +636,7 @@ function readSettings() {
 function updateSettings(patch) {
   const next = normalizeSettings({ ...readSettings(), ...(patch ?? {}) });
   try {
-    mkdirSync(`${HOME}/.dsh/memory`, { recursive: true });
+    mkdirSync(MEMORY_ROOT, { recursive: true });
     writeFileSync(SETTINGS_PATH, `${JSON.stringify(next, null, 2)}\n`);
   } catch {
     /* 写失败不回滚：下一次 readSettings 仍是旧值，面板会跟着回落 */
@@ -2082,17 +2133,17 @@ function compose(context) {
     const writeHint =
       values.globalEnabled === false
         ? ""
-        : "\n\n<!-- 写入本层：往 ~/.dsh/memory/topics/ 的某一片追加一行（- [YYYY-MM-DD] 事实），或新建主题文件（首行写「片名 · 关键词」路由注释） -->";
+        : `\n\n<!-- 写入本层：往 ${DSH_HOME_DISPLAY}/memory/topics/ 的某一片追加一行（- [YYYY-MM-DD] 事实），或新建主题文件（首行写「片名 · 关键词」路由注释） -->`;
     // 同样过 neutralizePromptVars：MAPLESS_POINTER 现在是常量、不含 `{{`，但它随时可能被
     // 后续改动写进模板占位符 —— 与地图/索引一样必须拆开，否则整段组装会抛 unknown variable。
     blocks.push(neutralizePromptVars(`${MAPLESS_POINTER}${writeHint}`));
   } else if (values.globalEnabled !== false) {
     if (mode === "full") {
       // full 模式：走分片正文（而不是已废弃的 memory.md 导航索引）——见 renderShardFull
-      const body = renderShardFull(`全局记忆 · ${HOME}/.dsh/memory`, layerFiles(TOPICS_DIR, GLOBAL_MEMORY));
+      const body = renderShardFull(`全局记忆 · ${MEMORY_ROOT}`, layerFiles(TOPICS_DIR, GLOBAL_MEMORY));
       if (body) blocks.push(neutralizePromptVars(body));
     } else {
-      const body = renderLayer(mode, `全局记忆 · ${HOME}/.dsh/memory`, layerFiles(TOPICS_DIR, GLOBAL_MEMORY));
+      const body = renderLayer(mode, `全局记忆 · ${MEMORY_ROOT}`, layerFiles(TOPICS_DIR, GLOBAL_MEMORY));
       if (body) {
         // 索引 / 地图里的标题同样可能含 `{{` —— 必须与 full 模式一样拆开，否则整段组装会炸
         blocks.push(
@@ -2376,15 +2427,16 @@ const BASH_SED_I_RE = /(?:^|[\s;&|()])sed\s+(?:[^;&|()]*?\s)?-i\b/;
  * 匹配前命令文本会先展开 `~` / `$HOME` / `%USERPROFILE%` 并把反斜杠归一成 `/`，
  * 因此这里只留归一化后的绝对形态即可覆盖 Windows 与 POSIX 两种写法。
  */
-const MEMORY_PATH_TOKENS = [`${HOME}/.dsh/memory.md`, `${HOME}/.dsh/AGENTS.md`, `${HOME}/.dsh/memory`];
+const MEMORY_PATH_TOKENS = [GLOBAL_MEMORY, dshPath("AGENTS.md"), MEMORY_ROOT];
 
 /**
- * shell 命令文本归一化（**只用于匹配，不用于执行**）：反斜杠转 `/`、展开 home 别名。
+ * shell 命令文本归一化（**只用于匹配，不用于执行**）：反斜杠转 `/`、展开 home / DSH_HOME 别名。
  * @param {unknown} command - shell 命令。
  * @returns {string} 归一化后的命令文本。
  */
 function normalizeCommandText(command) {
   let s = String(command ?? "").replace(/\\/g, "/");
+  s = s.replace(/\$\{DSH_HOME\}|\$DSH_HOME\b|%DSH_HOME%|\$env:DSH_HOME/gi, () => DSH_HOME);
   s = s.replace(/\$\{HOME\}|\$HOME\b|%USERPROFILE%|\$env:USERPROFILE/gi, () => HOME);
   return s.replace(/(^|[\s"'=:(;&|])~(?=\/)/g, (_match, lead) => `${lead}${HOME}`);
 }
@@ -2529,7 +2581,7 @@ function messagesOfSummon(guarded, values) {
   const lines = [];
   lines.push(
     `<!-- 卡片召唤记忆块 · ${name} -->`,
-    `本会话由 dsh-card-summon 召唤（${name}）。长期记忆（全局 ~/.dsh/memory/topics/、项目层、规则文件）【已屏蔽注入，也不应写入】`,
+    `本会话由 dsh-card-summon 召唤（${name}）。长期记忆（全局 ${DSH_HOME_DISPLAY}/memory/topics/、项目层、规则文件）【已屏蔽注入，也不应写入】`,
     `——剧情/世界观/互动事实是卡片上下文，不是用户与仓库的事实，留在长期记忆会污染后续所有会话。`,
   );
   if (card && values?.cardsEnabled !== false) {
@@ -2588,9 +2640,9 @@ function messagesOfSummon(guarded, values) {
 function memoryTargetOf(path) {
   const normalized = normalizeToolPath(path);
   if (normalized.length === 0) return null;
-  if (samePath(normalized, `${HOME}/.dsh/memory.md`)) return { kind: "global-single", layer: "global" };
-  if (samePath(normalized, `${HOME}/.dsh/AGENTS.md`)) return { kind: "rules", layer: "rules" };
-  const root = `${HOME}/.dsh/memory`;
+  if (samePath(normalized, GLOBAL_MEMORY)) return { kind: "global-single", layer: "global" };
+  if (samePath(normalized, dshPath("AGENTS.md"))) return { kind: "rules", layer: "rules" };
+  const root = MEMORY_ROOT;
   if (!isUnderPath(normalized, root) || samePath(normalized, root)) return null;
   const rel = normalized.slice(root.length + 1);
   const relKey = pathKey(rel);
@@ -2736,7 +2788,7 @@ function runWriteRules(p) {
   if (p.target?.kind === "global-single" && p.added?.some((l) => ENTRY_LINE_RE.test(l))) {
     return deny(
       "dsh-memory write-guard：memory.md 已改为纯导航索引，不要往里写记忆条目。" +
-        "请把条目追加到 ~/.dsh/memory/topics/ 下对应主题分片（每个主题一个 .md，按主题归类）。",
+        `请把条目追加到 ${DSH_HOME_DISPLAY}/memory/topics/ 下对应主题分片（每个主题一个 .md，按主题归类）。`,
     );
   }
 
@@ -2860,7 +2912,8 @@ function runCommandHook(command, payload, timeoutMs) {
  */
 function auditLog(entry) {
   try {
-    const path = `${HOME}/.dsh/memory/audit.log`;
+    mkdirSync(MEMORY_ROOT, { recursive: true });
+    const path = AUDIT_LOG_PATH;
     try {
       if (existsSync(path) && statSync(path).size > AUDIT_MAX_BYTES) {
         rmSync(`${path}.1`, { force: true });
@@ -3160,7 +3213,7 @@ async function postExecuteHook(exec, result, next) {
             `⚠️ dsh-memory 审计：刚写入的 ${bad.length} 行不符合条目格式（应为 \`- [YYYY-MM-DD] 事实\`${indexShape ? " 或 `- [标题](文件.md) — 摘要`" : ""}），请立即用 edit 修正，不要留着坏格式：\n${bad.map((l) => `  ${l.trim().slice(0, 120)}`).join("\n")}`,
           );
         }
-        if (values.audit !== false) notes.push(`📝 已审计：${built.path}（+${built.payload.added.length}/−${built.payload.removed.length} 行）→ ~/.dsh/memory/audit.log`);
+        if (values.audit !== false) notes.push(`📝 已审计：${built.path}（+${built.payload.added.length}/−${built.payload.removed.length} 行）→ ${DSH_HOME_DISPLAY}/memory/audit.log`);
         if (notes.length > 0) {
           return { ...downstream, additionalContexts: [contextMessage(notes.join("\n")), ...(downstream?.additionalContexts ?? [])] };
         }
@@ -3194,10 +3247,10 @@ async function postExecuteHook(exec, result, next) {
 const DISCIPLINE_HEAD = {
   mapless: [
     "     · 【开工先查】非琐碎任务开头先调 `memory_search`（拿任务里的关键词：框架 / 工具 / 文件名 / 报错码 / 用户原话里的名词）；返回里的「相关记忆片」段就是路由地图（按 query 现算的 top8 片名+关键词），据此判断该读哪片，再 `read path=<片> offset=<行号>` 取原文。命中条目/行号才动手，没命中就不读，别整库通读。**全局记忆与目录形态的项目记忆都没有常驻索引**（只有单文件形态的小项目层可能自带逐条内联 / 地图段落，按那一段的指引读它）",
-    "     · 【搜偏了】本机的坑是中文口语 ↔ 英文专名的词汇鸿沟（「外网连回」搜不到 remote-access、「状态条文案」搜不到 effort-slider）：首次搜索若只返回无关条目，先换更专的词（英文插件名 / 文件名 / 报错码 / 设置键名）再搜一次，仍无命中才用 `grep pattern=\"<关键词>\" path=\"~/.dsh/memory\"` 兜底",
+    `     · 【搜偏了】本机的坑是中文口语 ↔ 英文专名的词汇鸿沟（「外网连回」搜不到 remote-access、「状态条文案」搜不到 effort-slider）：首次搜索若只返回无关条目，先换更专的词（英文插件名 / 文件名 / 报错码 / 设置键名）再搜一次，仍无命中才用 \`grep pattern="<关键词>" path="${DSH_HOME_DISPLAY}/memory"\` 兜底`,
   ],
   map: [
-    "     · 【开工先查】非琐碎任务开头先取线索：拿任务里的关键词（框架 / 工具 / 文件名 / 报错码 / 用户原话里的名词）先调 `memory_search` 查记忆；命中条目 / 行号再动手，没命中就不读，别整库通读。只有 `memory_search` 无命中、或要精确正则 / 按路径限定范围 / 回读已知文件时，才用 `grep` / `read` 直查记忆目录 —— 全局为 `~/.dsh/memory/topics`，项目层路径见下面各片段。（片段里**已经逐条内联**的层不用再检索：直接按行号 `read` 即可；标着「地图模式」的层才需要先查）",
+    `     · 【开工先查】非琐碎任务开头先取线索：拿任务里的关键词（框架 / 工具 / 文件名 / 报错码 / 用户原话里的名词）先调 \`memory_search\` 查记忆；命中条目 / 行号再动手，没命中就不读，别整库通读。只有 \`memory_search\` 无命中、或要精确正则 / 按路径限定范围 / 回读已知文件时，才用 \`grep\` / \`read\` 直查记忆目录 —— 全局为 \`${DSH_HOME_DISPLAY}/memory/topics\`，项目层路径见下面各片段。（片段里**已经逐条内联**的层不用再检索：直接按行号 \`read\` 即可；标着「地图模式」的层才需要先查）`,
     "     · 【读法】`memory_search` 命中行自带行号 → `read path=<片路径> offset=<行号> limit=<要几条>`；片名与关键词只说明主题、不保证内容，禁止凭片名臆测",
   ],
   index: [
@@ -3214,7 +3267,7 @@ const DISCIPLINE_TAIL = [
   "     · 【检索分级】1–2 条由主代理自己读；要同时读 ≥3 条 / 跨 ≥2 片 / 某片正文 ≥3k 字符时 → 派**检索子代理**：工具表里有 `subagent_memory` 就用它（固定低档思考强度、工具面只留 read/grep/glob，返回更快），没有就退回 `subagent`。只让它回「与任务相关的事实 + 所在文件与行号」，不要把整片原文带回主对话（原文留在它的上下文里）",
   "     · 【写入判据】值得记：可复用的结论、用户偏好、坑与成因；不值得记：过程叙述、能从仓库或 git 推导的内容、一次性中间状态",
   "     · 【写入工具】有新结论时优先调用 `memory_write`（`append` 追加 / `replace` 就地改写 / `create` 新建分片，由宿主定位全局·项目·卡片层并落盘，不受隔离 HOME 影响）；也兼容原生 write/edit",
-  "     · 条目格式 `- [YYYY-MM-DD] 事实`；全局层写 ~/.dsh/memory/topics/ 分片（**新片首行写 `<!-- 片名 · 关键词… -->`**，关键词会进索引供路由），项目层写对应文件并登记 MEMORY.md；某片出现 ⚠️超建议 时按子主题就地拆片",
+  `     · 条目格式 \`- [YYYY-MM-DD] 事实\`；全局层写 ${DSH_HOME_DISPLAY}/memory/topics/ 分片（**新片首行写 \`<!-- 片名 · 关键词… -->\`**，关键词会进索引供路由），项目层写对应文件并登记 MEMORY.md；某片出现 ⚠️超建议 时按子主题就地拆片`,
   "     · 同一事实有了新结论就**就地改写那一行**（不追加第二条、不写「已改为」的变迁史）；发现过时条目就地修正",
   "     · 写入动作由钩子校验：格式错/含凭据/覆盖历史 → 直接拒绝（deny，原因会回到你面前）；shell 写记忆不转人工，凭据字面量同样落盘前 deny",
 ];
@@ -3375,7 +3428,9 @@ async function handleWrite(req, res) {
  */
 async function handleSettings(req, res) {
   const method = String(req.method ?? "GET").toUpperCase();
-  if (method === "GET") return sendJson(res, 200, { ok: true, value: readSettings(), projects: knownProjects() });
+  if (method === "GET") {
+    return sendJson(res, 200, { ok: true, value: readSettings(), projects: knownProjects(), dshHome: DSH_HOME_DISPLAY });
+  }
   if (String(req.headers?.["x-dsh-memory"] ?? "") !== "1") {
     return sendJson(res, 403, { ok: false, error: "missing x-dsh-memory header" });
   }
@@ -3389,7 +3444,7 @@ async function handleSettings(req, res) {
   if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
     return sendJson(res, 400, { ok: false, error: "patch must be an object" });
   }
-  return sendJson(res, 200, { ok: true, value: updateSettings(patch), projects: knownProjects() });
+  return sendJson(res, 200, { ok: true, value: updateSettings(patch), projects: knownProjects(), dshHome: DSH_HOME_DISPLAY });
 }
 
 // ── 卡片记忆层路由：列表 + 按卡清除（设置面板 / dsh-card-summon 召唤面板共用）──
@@ -3523,9 +3578,9 @@ function resolveMemoryWriteTarget(args, exec) {
     if (normalized === "" || /(?:^|\/)\.\.(?:\/|$)/.test(normalized)) {
       return { ok: false, error: "path 非法或包含路径穿越（..）。" };
     }
-    const resolved = normalizePathText(resolve(normalized));
-    const memRoot = normalizePathText(`${HOME}/.dsh/memory`);
-    const globalSingle = normalizePathText(`${HOME}/.dsh/memory.md`);
+    const resolved = isAbsoluteNormalized(normalized) ? normalized : normalizePathText(resolve(normalized));
+    const memRoot = MEMORY_ROOT;
+    const globalSingle = GLOBAL_MEMORY;
     if (!isUnderPath(resolved, memRoot) && !samePath(resolved, globalSingle)) {
       return { ok: false, error: `path 超出长期记忆目录（${memRoot}）：${rawPath}` };
     }
@@ -3558,8 +3613,8 @@ function resolveMemoryWriteTarget(args, exec) {
       return { ok: false, error: "当前会话工作目录不可用，无法自动定位项目记忆；请显式传入 path 或 layer=global。" };
     }
     const slug = slugOf(cwd);
-    const projDir = `${HOME}/.dsh/memory/projects/${slug}`;
-    const projSingle = `${HOME}/.dsh/memory/projects/${slug}.md`;
+    const projDir = `${PROJECT_DIR}/${slug}`;
+    const projSingle = `${PROJECT_DIR}/${slug}.md`;
     const rawFile = firstText(args?.file);
     if (rawFile !== "") {
       const fname = sanitizeMemoryFileName(rawFile);
@@ -3793,7 +3848,7 @@ function toolMemoryHit(rawName, rawArgs) {
   // 自家检索工具：无单一文件 path，整轮记一条「记忆检索」（活动栏可见，不进文件明细）。
   // layer 现阶段记忆根只有全局/项目两层由检索结果各自携带，活动条目统一记 global 层。
   if (name === "memory_search") {
-    return { path: `${HOME}/.dsh/memory`, kind: "search", layer: "global", label: "记忆检索", tool: "memory_search" };
+    return { path: MEMORY_ROOT, kind: "search", layer: "global", label: "记忆检索", tool: "memory_search" };
   }
   if (name === "memory_write") {
     const rawPath = firstText(args.path);
@@ -3810,7 +3865,7 @@ function toolMemoryHit(rawName, rawArgs) {
     }
     if (layer === "project") {
       return {
-        path: `${HOME}/.dsh/memory/projects`,
+        path: PROJECT_DIR,
         kind: fname === "MEMORY.md" ? "project-index" : "project-body",
         layer: "project",
         label: fname !== "" ? activityLabel(fname) : "项目记忆",
@@ -3843,7 +3898,7 @@ function toolMemoryHit(rawName, rawArgs) {
     return { path: args.path, kind: hit.kind === "other" ? "topics-dir" : hit.kind, layer: hit.layer, tool: name };
   }
   if (name === "bash" && typeof args.command === "string" && mentionsMemoryPath(args.command)) {
-    return { path: `${HOME}/.dsh/memory`, kind: "other", layer: "global", tool: "bash" };
+    return { path: MEMORY_ROOT, kind: "other", layer: "global", tool: "bash" };
   }
   return null;
 }
@@ -4169,7 +4224,7 @@ export function apply(ctx) {
                 type: "string",
                 enum: ["global", "project", "card"],
                 description:
-                  "目标记忆层（传 path 时可省略）：global = 全局主题分片 ~/.dsh/memory/topics/<file>；project = 当前项目记忆；card = 当前角色卡召唤的专属卡片记忆。",
+                  `目标记忆层（传 path 时可省略）：global = 全局主题分片 ${DSH_HOME_DISPLAY}/memory/topics/<file>；project = 当前项目记忆；card = 当前角色卡召唤的专属卡片记忆。`,
               },
               file: {
                 type: "string",
@@ -4179,7 +4234,7 @@ export function apply(ctx) {
               path: {
                 type: "string",
                 description:
-                  "可选：记忆文件的绝对路径或 ~/ 路径（须位于 ~/.dsh/memory/ 内，优先级高于 layer+file；适合刚从 memory_search 拿到精确路径时直接传）。",
+                  `可选：记忆文件的绝对路径或 ~/ 路径（须位于 ${DSH_HOME_DISPLAY}/memory/ 内，优先级高于 layer+file；适合刚从 memory_search 拿到精确路径时直接传）。`,
               },
               content: {
                 type: "string",
