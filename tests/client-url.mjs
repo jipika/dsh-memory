@@ -55,6 +55,10 @@ assert.equal(
   makeApi('https://example.test/dsh/')('/activity?turn=7&sessionId=a%2Fb'),
   '/dsh/dsh-memory/activity?turn=7&sessionId=a%2Fb',
 );
+assert.equal(
+  makeApi(undefined)('/settings'),
+  '/dsh-memory/settings',
+);
 
 assert.ok(
   !/fetch\(\s*["']\/dsh-memory/.test(source),

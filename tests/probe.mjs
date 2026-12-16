@@ -1469,6 +1469,322 @@ console.log(JSON.stringify({
   check(process.platform === "linux" || winHome.caseTopic === "topic", "win: 盘符 home 下大小写不敏感匹配");
   check(winHome.bash === true && winHome.bashRead === false, "win: bash 守卫在反斜杠 + 空格路径下仍准确");
   check(winHome.slug === "--C-Users-probe-code-demo--", "win: 盘符 cwd 的 slug 不含非法字符（与 DSH projectKey 同形）");
+
+  // ── Issue #2：DSH_HOME 跟随回归测试 ────────────────────────────────────────
+  check(
+    host.resolveDshHome({}, "/Users/u") === "/Users/u/.dsh",
+    "dsh_home: 未设 DSH_HOME 回退 <HOME>/.dsh",
+  );
+  check(
+    host.resolveDshHome({ DSH_HOME: "   " }, "/Users/u") === "/Users/u/.dsh",
+    "dsh_home: 空白 DSH_HOME 视为未设置（不落到 cwd）",
+  );
+  check(
+    host.resolveDshHome({ DSH_HOME: "~/custom-dsh" }, "/Users/u") === "/Users/u/custom-dsh",
+    "dsh_home: 支持 ~/ 前缀展开",
+  );
+  check(
+    host.resolveDshHome({ DSH_HOME: "D:\\dsh-data\\" }, "C:/Users/u") === "D:/dsh-data",
+    "dsh_home: Windows 盘符 DSH_HOME 归一化为正斜杠并去尾斜杠",
+  );
+
+  const customDshRoot = mkdtempSync(join(tmpdir(), "dsh-memory-custom-home-"));
+  const customUserHome = mkdtempSync(join(tmpdir(), "dsh-memory-user-home-"));
+  try {
+    const customRun = childJson(
+      runChild(
+        { HOME: customUserHome, USERPROFILE: customUserHome, DSH_HOME: customDshRoot },
+        `
+const { existsSync, readFileSync } = await import("node:fs");
+const { Readable } = await import("node:stream");
+const reqOf = (url, method = "GET", headers = {}, body = "") => {
+  const s = Readable.from(body ? [Buffer.from(body)] : []);
+  s.url = url;
+  s.method = method;
+  s.headers = headers;
+  return s;
+};
+const call = async (url, method = "GET", headers = {}, body = "") => {
+  let code = 0;
+  let out = "";
+  const res = {
+    writeHead(c) { code = c; },
+    end(b = "") { out += String(b); },
+  };
+  await host.handleRoute(reqOf(url, method, headers, body), res);
+  return { code, json: JSON.parse(out) };
+};
+host.updateSettings({ maxChars: 12345 });
+const settingsGet = await call("/dsh-memory/settings");
+const rulesWrite = await call("/dsh-memory/write", "POST", { "x-dsh-memory": "1" }, JSON.stringify({ target: "rules", file: "AGENTS.md", text: "# custom dsh rules\\n" }));
+const memWrite = await host.executeMemoryWrite({ action: "append", layer: "global", file: "dsh-home-test.md", content: "- [2026-06-01] custom DSH_HOME works" }, {});
+console.log(JSON.stringify({
+  dshHome: host.DSH_HOME,
+  display: host.DSH_HOME_DISPLAY,
+  settingsInCustom: existsSync(host.DSH_HOME + "/memory/settings.json"),
+  settingsInDefault: existsSync(process.env.HOME + "/.dsh/memory/settings.json"),
+  settingsDshHome: settingsGet.json.dshHome,
+  rulesInCustom: existsSync(host.DSH_HOME + "/AGENTS.md") && readFileSync(host.DSH_HOME + "/AGENTS.md", "utf8").includes("custom dsh rules"),
+  rulesInDefault: existsSync(process.env.HOME + "/.dsh/AGENTS.md"),
+  rulesWriteOk: rulesWrite.code === 200 && rulesWrite.json.ok === true,
+  memWriteOk: memWrite.ok === true && existsSync(host.DSH_HOME + "/memory/topics/dsh-home-test.md"),
+  auditInCustom: existsSync(host.DSH_HOME + "/memory/audit.log"),
+  targetCustomTopic: host.memoryTargetOf(host.DSH_HOME + "/memory/topics/a.md")?.kind ?? null,
+  targetCustomRules: host.memoryTargetOf(host.DSH_HOME + "/AGENTS.md")?.kind ?? null,
+  targetEnvVar: host.memoryTargetOf("$DSH_HOME/memory/topics/a.md")?.kind ?? null,
+  targetWinEnvVar: host.memoryTargetOf("%DSH_HOME%\\\\memory\\\\topics\\\\a.md")?.kind ?? null,
+  targetDefaultIgnored: host.memoryTargetOf(process.env.HOME + "/.dsh/memory/topics/a.md"),
+  bashCustomEnv: host.bashTouchesMemory('echo x >> "$DSH_HOME/memory/topics/a.md"'),
+  bashCustomRead: host.bashTouchesMemory('cat "$DSH_HOME/memory/topics/a.md" 2>/dev/null'),
+  pointerMentionsCustom: host.MAPLESS_POINTER.includes(host.DSH_HOME + "/memory/topics"),
+}));
+`,
+      ),
+    );
+    check(
+      customRun.settingsInCustom === true && customRun.settingsInDefault === false,
+      "dsh_home: settings.json 落在 DSH_HOME 下，不污染 ~/.dsh",
+    );
+    check(
+      customRun.rulesWriteOk === true && customRun.rulesInCustom === true && customRun.rulesInDefault === false,
+      "dsh_home: 面板编辑 AGENTS.md 落在 DSH_HOME/AGENTS.md 而非 ~/.dsh",
+    );
+    check(
+      customRun.settingsDshHome === customRun.dshHome && customRun.pointerMentionsCustom === true,
+      "dsh_home: /dsh-memory/settings 与提示词展示真实 DSH_HOME 路径",
+    );
+    check(
+      customRun.memWriteOk === true && customRun.auditInCustom === true,
+      "dsh_home: memory_write 与 audit.log 均落盘到 DSH_HOME/memory/",
+    );
+    check(
+      customRun.targetCustomTopic === "topic" &&
+        customRun.targetCustomRules === "rules" &&
+        customRun.targetEnvVar === "topic" &&
+        customRun.targetWinEnvVar === "topic" &&
+        customRun.targetDefaultIgnored === null,
+      "dsh_home: memoryTargetOf 精准识别 DSH_HOME 与 $DSH_HOME/%DSH_HOME%，且不再把旧 ~/.dsh 误判为记忆目录",
+    );
+    check(
+      customRun.bashCustomEnv === true && customRun.bashCustomRead === false,
+      "dsh_home: bash 写入守卫识别 $DSH_HOME 且不误伤只读命令",
+    );
+
+    const winDsh = childJson(
+      runChild(
+        { HOME: "", USERPROFILE: "C:\\Users\\probe", DSH_HOME: "D:\\dsh-data" },
+        `
+console.log(JSON.stringify({
+  dshHome: host.DSH_HOME,
+  topic: host.memoryTargetOf("D:\\\\dsh-data\\\\memory\\\\topics\\\\a.md")?.kind ?? null,
+  rules: host.memoryTargetOf("D:\\\\dsh-data\\\\AGENTS.md")?.kind ?? null,
+  oldHomeIgnored: host.memoryTargetOf("C:\\\\Users\\\\probe\\\\.dsh\\\\memory\\\\topics\\\\a.md"),
+  bashWinEnv: host.bashTouchesMemory('echo x >> "%DSH_HOME%\\\\memory\\\\topics\\\\a.md"'),
+}));
+`,
+      ),
+    );
+    check(
+      winDsh.dshHome === "D:/dsh-data" &&
+        winDsh.topic === "topic" &&
+        winDsh.rules === "rules" &&
+        winDsh.oldHomeIgnored === null &&
+        winDsh.bashWinEnv === true,
+      "dsh_home: Windows D:\\dsh-data 场景下全部路径与 %DSH_HOME% 守卫准确工作",
+    );
+  } finally {
+    rmSync(customDshRoot, { recursive: true, force: true });
+    rmSync(customUserHome, { recursive: true, force: true });
+  }
+
+  // ── Issue #3：client.js 多语言 i18n 与 DSH_HOME 面板展示回归测试 ────────────
+  {
+    const { ns, dictionaries } = clientExports.__locale ?? {};
+    check(ns === "dsh-memory", "i18n: client 导出命名空间 dsh-memory");
+    const zhKeys = Object.keys(dictionaries?.zh ?? {}).sort();
+    const enKeys = Object.keys(dictionaries?.en ?? {}).sort();
+    check(
+      zhKeys.length > 40 && JSON.stringify(zhKeys) === JSON.stringify(enKeys),
+      `i18n: zh 与 en 词典键集合完全对齐（共 ${zhKeys.length} 项）`,
+    );
+    const placeholdersOf = (str) => [...String(str).matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
+    const badPlaceholders = zhKeys.filter(
+      (k) => placeholdersOf(dictionaries.zh[k]) !== placeholdersOf(dictionaries.en[k]),
+    );
+    check(badPlaceholders.length === 0, `i18n: 所有词条占位符中英文一致（不一致：${badPlaceholders.join(",")}）`);
+    const badChars = zhKeys.filter(
+      (k) => /[\u200B\uFEFF]/.test(dictionaries.zh[k]) || /[\u200B\uFEFF]/.test(dictionaries.en[k]) || !dictionaries.zh[k] || !dictionaries.en[k],
+    );
+    check(badChars.length === 0, "i18n: 无空词条且不含零宽空格/BOM");
+
+    // 模拟带 ctx.locale 的 DSH 客户端宿主：切换 zh <-> en
+    let activeLocale = "zh";
+    const registeredDicts = new Map();
+    const localeListeners = new Set();
+    let disposedCount = 0;
+    const mockLocale = {
+      register(namespace, map) {
+        registeredDicts.set(namespace, map);
+        return () => {
+          registeredDicts.delete(namespace);
+          disposedCount += 1;
+        };
+      },
+      bind(namespace) {
+        return (key, params) => {
+          const dict = registeredDicts.get(namespace)?.[activeLocale] ?? registeredDicts.get(namespace)?.en ?? {};
+          const tpl = dict[key] ?? key;
+          if (!params) return tpl;
+          return String(tpl).replace(/\{(\w+)\}/g, (m, name) => (name in params ? String(params[name]) : m));
+        };
+      },
+      subscribe(fn) {
+        localeListeners.add(fn);
+        return () => localeListeners.delete(fn);
+      },
+      setLocale(next) {
+        activeLocale = next;
+        localeListeners.forEach((fn) => fn());
+      },
+    };
+
+    const prevFetch = globalThis.fetch;
+    const prevWindow = globalThis.window;
+    const i18nRegs = [];
+    const cleanups = [];
+    const i18nReact = makeReact();
+    globalThis.fetch = (url) => {
+      const s = String(url);
+      if (s.includes("/settings")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ ok: true, value: { ...store, turnTail: true }, projects: [SLUG], dshHome: "D:/dsh-data" }),
+        });
+      }
+      if (s.includes("/activity")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              ok: true,
+              activity: {
+                reads: [{ tool: "memory_search", path: "D:/dsh-data/memory", kind: "search", label: "记忆检索" }],
+                writes: [{ tool: "write", path: "D:/dsh-data/memory/topics/demo.md", kind: "topic", label: "demo" }],
+              },
+            }),
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, files: [] }) });
+    };
+    globalThis.window = {
+      __ModuleLoader__: {
+        load: ({ factory }) => {
+          const mod = factory((spec) => {
+            if (spec === "react") return i18nReact;
+            throw new Error("unexpected require " + spec);
+          });
+          mod.apply({
+            locale: mockLocale,
+            slots: { inject: (_s, fn) => fn(), register: (o, C) => i18nRegs.push({ o, C }) },
+            effect: (fn) => { const d = fn(); if (typeof d === "function") cleanups.push(d); },
+          });
+        },
+      },
+    };
+    try {
+      new Function(readFileSync(new URL("../client.js", import.meta.url), "utf8"))();
+      await tick();
+
+      check(registeredDicts.has("dsh-memory"), "i18n: apply 时向 ctx.locale 注册 dsh-memory 词典");
+      check(
+        i18nRegs[0]?.o.locale === "dsh-memory" && typeof i18nRegs[0]?.o.label === "function",
+        "i18n: settings.section 带 locale 声明且 label 为响应式 thunk",
+      );
+      check(i18nRegs[1]?.o.locale === "dsh-memory", "i18n: turnTail 插槽带 locale 声明");
+      check(i18nRegs[0].o.label() === "记忆", "i18n: zh 下导航 label 返回「记忆」");
+
+      mockLocale.setLocale("en");
+      check(i18nRegs[0].o.label() === "Memory", "i18n: 切到 en 后导航 label 返回 Memory");
+
+      i18nReact.__reset();
+      const enPane = resolve(i18nRegs[0].C({ t: mockLocale.bind("dsh-memory") }));
+      const enStrings = [];
+      collect(enPane, (n) => { for (const c of n.children ?? []) if (typeof c === "string") enStrings.push(c); });
+      check(
+        enStrings.includes("Memory") &&
+          enStrings.includes("Global rules") &&
+          enStrings.includes("Global memory") &&
+          enStrings.includes("Project layer (per workspace)") &&
+          enStrings.includes("Injection mode") &&
+          enStrings.includes("Write / read hooks"),
+        "i18n: en 模式下设置面板标题与所有分组均为英文",
+      );
+      check(
+        enStrings.some((s) => s.includes("D:/dsh-data/AGENTS.md")) &&
+          enStrings.some((s) => s.includes("D:/dsh-data/memory/settings.json")) &&
+          !enStrings.some((s) => s.includes("settings.yaml")),
+        "i18n + dsh_home: 面板显示自定义 DSH_HOME 路径，且页脚已修正为 settings.json（无过时 settings.yaml）",
+      );
+
+      const tailReact = makeReact();
+      let effectIdx = 0;
+      const ranEffects = new Set();
+      const origReset = tailReact.__reset;
+      tailReact.__reset = () => { effectIdx = 0; origReset(); };
+      tailReact.useEffect = (fn) => {
+        const idx = effectIdx++;
+        if (ranEffects.has(idx)) return;
+        ranEffects.add(idx);
+        try { fn(); } catch { /* noop */ }
+      };
+      let tailComp = null;
+      globalThis.window = {
+        __ModuleLoader__: {
+          load: ({ factory }) => {
+            const mod = factory((spec) => (spec === "react" ? tailReact : null));
+            const localRegs = [];
+            mod.apply({
+              locale: mockLocale,
+              slots: { inject: (_s, fn) => fn(), register: (o, C) => localRegs.push({ o, C }) },
+              effect: () => {},
+            });
+            tailComp = localRegs[1].C;
+          },
+        },
+      };
+      new Function(readFileSync(new URL("../client.js", import.meta.url), "utf8"))();
+      await tick();
+      tailReact.__reset();
+      tailComp({ turn: { status: "closed", turn: 1 }, sessionId: "s1", seq: 1, t: mockLocale.bind("dsh-memory") });
+      await tick();
+      tailReact.__reset();
+      const enTail = resolve(tailComp({ turn: { status: "closed", turn: 1 }, sessionId: "s1", seq: 1, t: mockLocale.bind("dsh-memory") }));
+      const enTailStrings = [];
+      collect(enTail, (n) => { for (const c of n.children ?? []) if (typeof c === "string") enTailStrings.push(c); });
+      check(
+        enTailStrings.includes("Turn memory") && enTailStrings.includes("Read 1") && enTailStrings.includes("Wrote 1"),
+        "i18n: en 模式下回合记忆栏显示英文摘要（Turn memory / Read 1 / Wrote 1）",
+      );
+      const tailBtn = collect(enTail, hasClass("dm-turntail-bar"))[0];
+      tailBtn?.props?.onClick?.();
+      tailReact.__reset();
+      const enTailOpen = resolve(tailComp({ turn: { status: "closed", turn: 1 }, sessionId: "s1", seq: 1, t: mockLocale.bind("dsh-memory") }));
+      const enTailOpenStrings = [];
+      collect(enTailOpen, (n) => { for (const c of n.children ?? []) if (typeof c === "string") enTailOpenStrings.push(c); });
+      check(
+        enTailOpenStrings.includes("Read") && enTailOpenStrings.includes("Write") && enTailOpenStrings.includes("Memory search"),
+        "i18n: en 模式下回合记忆栏展开后显示 Read / Write / Memory search",
+      );
+
+      for (const fn of cleanups) fn();
+      check(disposedCount >= 1 && !registeredDicts.has("dsh-memory"), "i18n: effect 卸载时释放词典注册");
+    } finally {
+      globalThis.fetch = prevFetch;
+      globalThis.window = prevWindow;
+    }
+  }
 }
 
 console.log("dsh-memory probe — two-layer memory + rules, viewable & editable");
